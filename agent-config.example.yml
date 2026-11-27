@@ -315,7 +315,10 @@ harnex:
   # Opus 5.5 不能关闭思考。已验证型号以外的后续版本不会自动获得相同能力。
   # Haiku 5.5 默认自适应思考，关闭时不能使用 xhigh/max；Kimi K3.1 和 GLM FlashX 不支持关闭思考。
   # DeepSeek V4 Pro 与 Flash 均完整回传历史推理；固定旧快照的规则不变。
-  # Gemini 4 Argon 此处接入标准 Interactions；后台长输出的异步生命周期尚未接入。
+  # Gemini 4 Argon/Carbon/Hydrogen/Neon 使用原生 Interactions；前台长输出按服务端令牌自动续传。
+  # Hydrogen/Neon 支持 low/medium/high/xhigh；Carbon/Argon 支持 low/medium/high。
+  # 四者共享 1,048,576 输入/思考/输出窗口；不填 max-tokens 使用上游默认 65,536，
+  # 显式调大时相应预留输出预算，并在当前请求内续传；已配置的默认型号保持不变。
   # 2026-11-18：openai-responses 支持 gpt-6.2-astra / gpt-6.2-sol；两者不接受 none/minimal，
   # Chat 接口不能调用工具。anthropic-messages 支持 claude-fable-5-2 / claude-mythos-5-2，
   # dashscope-qwen-chat 支持 qwen4-max（完整思维链模式）。原有默认型号保持不变。

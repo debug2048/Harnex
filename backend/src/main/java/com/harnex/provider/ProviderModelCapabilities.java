@@ -34,7 +34,7 @@ public final class ProviderModelCapabilities {
         "model", "messages", "input", "instructions", "system", "tools", "tool_choice", "stream",
         "stream_options", "max_tokens", "max_completion_tokens", "max_output_tokens", "reasoning_effort",
         "reasoning", "thinking", "enable_thinking", "temperature", "prompt_cache_key", "prompt_cache_options",
-        "output_config", "generation_config", "system_instruction", "previous_interaction_id", "store", "include");
+        "output_config", "generation_config", "system_instruction", "previous_interaction_id", "continuation_token", "store", "include");
 
     private final Profile providerProfile;
     private final Map<String, Profile> modelProfiles;

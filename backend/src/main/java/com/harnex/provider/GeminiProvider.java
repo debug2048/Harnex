@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -22,10 +23,12 @@ import com.harnex.model.ChatMessage;
 import com.harnex.model.MessageAttachment;
 import com.harnex.model.StreamEvent;
 import com.harnex.model.ToolCall;
+import com.harnex.net.HttpExchangeState;
 import com.harnex.net.ProxyResolution;
 
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.Call;
+import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 
@@ -58,6 +61,7 @@ public final class GeminiProvider extends AbstractHttpProvider {
     private final Path uploadsRoot;
     private final long maxAttachmentBytes;
     private final int maxAttachmentsPerRequest;
+    private final OkHttpClient streamHttp;
 
     /** Request preferences; model/endpoint support remains capability-gated. */
     public record Options(int defaultMaxTokens, String effort, boolean nativeWebSearch) {
@@ -85,6 +89,8 @@ public final class GeminiProvider extends AbstractHttpProvider {
         this.maxAttachmentBytes = Math.max(0L, maxAttachmentBytes);
         this.maxAttachmentsPerRequest = Math.max(0, maxAttachmentsPerRequest);
         this.uploadsRoot = uploadsRoot == null ? null : uploadsRoot.toAbsolutePath().normalize();
+        // Long decode can pause between output checkpoints. Cancellation still belongs to the call scope.
+        this.streamHttp = http.newBuilder().readTimeout(20, TimeUnit.MINUTES).build();
     }
 
     @Override
@@ -111,45 +117,63 @@ public final class GeminiProvider extends AbstractHttpProvider {
         StreamState state = new StreamState();
         AtomicBoolean firstContentSeen = new AtomicBoolean(false);
         AtomicBoolean messageStarted = new AtomicBoolean(false);
-        AtomicBoolean terminalSeen = new AtomicBoolean(false);
-        Call call = newCall(httpRequest);
+        GeminiContinuation continuation = new GeminiContinuation(body);
+        Call call = null;
         long ttftMs = ttftBudgetMs > 0 ? Math.min(ttftBudgetMs, STREAM_TTFT_MS) : STREAM_TTFT_MS;
-        ProviderException pending = readSseStream(call, ttftMs, firstContentSeen, "network", () -> {
-            onEvent.accept(StreamEvent.of("message_start", Map.of("provider", name, "model", model)));
-            messageStarted.set(true);
-        }, payload -> {
-            JsonNode event = M.readTree(payload);
-            String eventType = event.path("event_type").asText("");
-            if ("error".equals(eventType)) {
-                terminalSeen.set(true);
-                throw streamError(event);
+        ProviderException pending = null;
+        while (true) {
+            if (cancelled()) {
+                pending = new ProviderException("cancelled", "Gemini generation cancelled");
+                break;
             }
-            processEvent(event, state, firstContentSeen, onEvent);
-            if ("interaction.completed".equals(eventType)) {
-                terminalSeen.set(true);
+            state.beginHop();
+            AtomicBoolean terminalSeen = new AtomicBoolean();
+            call = streamHttp.newCall(httpRequest.newBuilder()
+                .tag(HttpExchangeState.class, new HttpExchangeState()).build());
+            SseReadResult result = readSseStreamResult(call, ttftMs, firstContentSeen, "network", () -> {
+                if (messageStarted.compareAndSet(false, true)) {
+                    onEvent.accept(StreamEvent.of("message_start", Map.of("provider", name, "model", model)));
+                }
+            }, payload -> {
+                JsonNode event = M.readTree(payload);
+                String eventType = event.path("event_type").asText("");
+                if ("error".equals(eventType)) throw streamError(event);
+                processEvent(event, state, firstContentSeen, onEvent);
+                if ("interaction.completed".equals(eventType)) terminalSeen.set(true);
+                return terminalSeen.get();
+            });
+            pending = result.failure();
+            continuation.recordHop(state.usage);
+            if (pending == null && (result.cancellationRequested() || cancelled())) {
+                pending = new ProviderException("cancelled", "Gemini generation cancelled");
             }
-            return terminalSeen.get();
-        });
+            if (pending == null && !terminalSeen.get()) {
+                pending = new ProviderException("network", "Gemini stream ended before interaction.completed/error");
+            }
+            try {
+                state.finishFunctionArguments();
+                if (pending == null && "requires_continuation".equals(state.status)) {
+                    body = continuation.next(state.continuationToken);
+                    httpRequest = buildRequest(body);
+                    firstContentSeen.set(true); // A completed hop establishes progress even without visible text.
+                    continue;
+                }
+                if (pending == null && !isSuccessfulStatus(state.status)) {
+                    pending = new ProviderException("incomplete",
+                        "Gemini interaction ended with status=" + (state.status == null ? "unknown" : state.status));
+                }
+            } catch (ProviderException invalidOutput) {
+                if (pending == null) pending = invalidOutput;
+            }
+            break;
+        }
 
-        if (pending == null && !terminalSeen.get()) {
-            pending = new ProviderException("network", "Gemini stream ended before interaction.completed/error");
-        }
-        if (pending == null && !isSuccessfulStatus(state.status)) {
-            pending = new ProviderException("incomplete",
-                "Gemini interaction ended with status=" + (state.status == null ? "unknown" : state.status));
-        }
-        try {
-            state.finishFunctionArguments();
-        } catch (ProviderException invalidCall) {
-            if (pending == null) {
-                pending = invalidCall;
-            }
-        }
-
+        state.usage = continuation.usage();
         if (state.usage != null) {
             Map<String, Object> usage = new LinkedHashMap<>(state.usage.eventData());
             usage.put("model", model);
             usage.put("provider", name);
+            usage.put("contextPrompt", continuation.contextPrompt());
             onEvent.accept(StreamEvent.of("usage", usage));
             state.usage.record(metrics);
         }
@@ -196,7 +220,7 @@ public final class GeminiProvider extends AbstractHttpProvider {
                 pending != null, (System.nanoTime() - startedAt) / 1_000_000L);
         }
         if (pending != null) {
-            throw withExchange(pending, call);
+            throw continuation.failure(call == null ? pending : withExchange(pending, call));
         }
     }
 
@@ -219,23 +243,52 @@ public final class GeminiProvider extends AbstractHttpProvider {
     }
 
     @Override public OneShotResult oneShot(ChatRequest request, long timeoutMs) {
-        String model = request.getModel();
+        String model = effectiveModel(request.getModel());
         Map<String, Object> body = buildBody(request, false);
-        Call call = newCall(buildRequest(body));
-        return runWithTimeout(call, timeoutMs, response -> {
-            JsonNode interaction = M.readTree(readBoundedSuccessBody(response));
-            JsonNode usage = interaction.path("usage");
-            ProviderTokenUsage tokenUsage = usage.isObject() && !usage.isEmpty()
-                ? ProviderUsage.gemini(usage) : null;
-            if (tokenUsage != null) tokenUsage.record(metrics);
-            String status = interaction.path("status").asText("");
-            if (!isSuccessfulStatus(status)) {
-                throw new ProviderException("incomplete",
-                    "Gemini interaction ended with status=" + (status.isBlank() ? "unknown" : status)).withUsage(tokenUsage);
+        GeminiContinuation continuation = new GeminiContinuation(body);
+        StringBuilder text = new StringBuilder();
+        long started = System.nanoTime();
+        Call call = null;
+        try {
+            while (true) {
+                if (cancelled()) throw new ProviderException("cancelled", "Gemini generation cancelled");
+                long remaining = timeoutMs > 0
+                    ? timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) : 0;
+                if (timeoutMs > 0 && remaining <= 0) {
+                    throw new ProviderException("timeout", "Gemini generation exceeded its total timeout budget");
+                }
+                call = newCall(buildRequest(body));
+                JsonNode interaction = runWithTimeout(call, remaining,
+                    response -> M.readTree(readBoundedSuccessBody(response)));
+                JsonNode usage = interaction.path("usage");
+                continuation.recordHop(usage.isObject() && !usage.isEmpty() ? ProviderUsage.gemini(usage) : null);
+                if (cancelled()) throw new ProviderException("cancelled", "Gemini generation cancelled");
+                appendBounded(text, outputText(interaction.path("steps")), MAX_ASSISTANT_CHARS, "Gemini oneShot output");
+                String status = interaction.path("status").asText("");
+                if (isSuccessfulStatus(status)) {
+                    return new OneShotResult(text.toString(), name, model, continuation.usage());
+                }
+                if (!"requires_continuation".equals(status)) {
+                    throw new ProviderException("incomplete",
+                        "Gemini interaction ended with status=" + (status.isBlank() ? "unknown" : status));
+                }
+                body = continuation.next(continuationToken(interaction));
             }
-            return new OneShotResult(outputText(interaction.path("steps")), name,
-                effectiveModel(model), tokenUsage);
-        });
+        } catch (ProviderException failure) {
+            throw continuation.failure(call == null ? failure : withExchange(failure, call));
+        } finally {
+            if (continuation.usage() != null) continuation.usage().record(metrics);
+        }
+    }
+
+    private static boolean cancelled() {
+        var scope = ProviderCallScope.current();
+        return Thread.currentThread().isInterrupted() || scope != null && scope.isCancelled();
+    }
+
+    private static String continuationToken(JsonNode interaction) {
+        JsonNode token = interaction.path("continuation_token");
+        return token.isTextual() ? token.textValue() : null;
     }
 
     private Map<String, Object> buildBody(ChatRequest request, boolean stream) {
@@ -471,26 +524,29 @@ public final class GeminiProvider extends AbstractHttpProvider {
         String type = event.path("event_type").asText("");
         switch (type) {
             case "step.start" -> {
-                int index = checkedIndex(event.path("index").asInt(-1));
+                int index = state.hopIndex(event.path("index").asInt(-1));
                 Map<String, Object> step = M.convertValue(event.path("step"), new TypeReference<>() {});
                 state.setStep(index, step);
                 emitInitialStep(step, state, firstContentSeen, onEvent);
             }
             case "step.delta" -> {
-                int index = checkedIndex(event.path("index").asInt(-1));
+                int index = state.hopIndex(event.path("index").asInt(-1));
                 state.applyDelta(index, event.path("delta"), firstContentSeen, onEvent);
             }
-            case "step.stop" -> state.finishFunctionArgument(checkedIndex(event.path("index").asInt(-1)));
-            case "interaction.completed" -> {
+            case "step.stop" -> state.finishFunctionArgument(state.hopIndex(event.path("index").asInt(-1)));
+            case "interaction.status_update", "interaction.completed" -> {
                 JsonNode interaction = event.path("interaction");
-                state.status = interaction.path("status").asText("");
+                if ("interaction.completed".equals(type)) {
+                    state.status = interaction.path("status").asText("");
+                    state.continuationToken = continuationToken(interaction);
+                }
                 JsonNode usage = interaction.path("usage");
-                if (usage.isObject()) {
+                if (usage.isObject() && !usage.isEmpty()) {
                     state.usage = ProviderUsage.gemini(usage);
                 }
             }
             default -> {
-                // interaction.created/status_update and forward-compatible metadata events carry no output step.
+                // interaction.created and forward-compatible metadata events carry no output step.
             }
         }
     }
@@ -661,7 +717,21 @@ public final class GeminiProvider extends AbstractHttpProvider {
         private final StringBuilder text = new StringBuilder();
         private final StringBuilder reasoning = new StringBuilder();
         private String status;
+        private String continuationToken;
         private ProviderTokenUsage usage;
+        private int stepOffset;
+
+        private void beginHop() {
+            stepOffset = steps.size();
+            argumentBuffers.clear();
+            status = null;
+            continuationToken = null;
+            usage = null;
+        }
+
+        private int hopIndex(int index) {
+            return checkedIndex(stepOffset + checkedIndex(index));
+        }
 
         private void setStep(int index, Map<String, Object> step) {
             while (steps.size() <= index) {

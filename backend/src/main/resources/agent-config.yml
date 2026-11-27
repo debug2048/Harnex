@@ -622,9 +622,17 @@ harnex:
       reasoning-replay: native_items
       prompt-cache-mode: auto_prefix
       model-capability-rules:
-        # Standard stateless Interactions. Background long decode is a separate API lifecycle.
-        # https://ai.google.dev/gemini-api/docs/models/gemini-4-argon
-        - match: 'gemini-4-argon'
+        # Verified 2026-11-28. Stateless long decode follows continuation_token on the same endpoint.
+        # https://aistudio.google.com/docs/whats-new-gemini-4-neon
+        - match: 'gemini-4-(?:neon|hydrogen)'
+          capabilities:
+            output-reserve-tokens: 65536
+            reasoning-efforts: [low, medium, high, xhigh]
+            native-web-search: true
+            native-web-search-type: google_search
+        # Carbon/Argon keep their own effort whitelist; xhigh is not supported.
+        # https://aistudio.google.com/docs/whats-new-gemini-4-carbon
+        - match: 'gemini-4-(?:argon|carbon)'
           capabilities:
             output-reserve-tokens: 65536
             reasoning-efforts: [low, medium, high]
@@ -654,7 +662,10 @@ harnex:
             native-web-search: true
             native-web-search-type: google_search
       models:
-        - { id: gemini-4-argon, context-window: 1048576, label: "Gemini 4 Argon", tier: high, input-modalities: [text, image, audio, video, pdf] }
+        - { id: gemini-4-neon, context-window: 1048576, max-output-tokens: 1048576, label: "Gemini 4 Neon", tier: high, input-modalities: [text, image, audio, video, pdf] }
+        - { id: gemini-4-carbon, context-window: 1048576, max-output-tokens: 1048576, label: "Gemini 4 Carbon", tier: high, input-modalities: [text, image, audio, video, pdf] }
+        - { id: gemini-4-hydrogen, context-window: 1048576, max-output-tokens: 1048576, label: "Gemini 4 Hydrogen", tier: medium, input-modalities: [text, image, audio, video, pdf] }
+        - { id: gemini-4-argon, context-window: 1048576, max-output-tokens: 1048576, label: "Gemini 4 Argon", tier: high, input-modalities: [text, image, audio, video, pdf] }
         - { id: gemini-3.8-flash, context-window: 1048576, label: "Gemini 3.8 Flash", tier: high, input-modalities: [text, image, audio, video, pdf] }
         - { id: gemini-3.7-flash, context-window: 1048576, label: "Gemini 3.7 Flash", tier: high, input-modalities: [text, image, audio, video, pdf] }
         - { id: gemini-3.6-flash, context-window: 1048576, label: "Gemini 3.6 Flash", tier: high, input-modalities: [text, image, audio, video, pdf] }

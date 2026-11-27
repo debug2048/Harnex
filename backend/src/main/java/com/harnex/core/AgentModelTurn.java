@@ -278,7 +278,9 @@ final class AgentModelTurn {
                         if (total > 0) {
                             budget.addTokens(total);
                         }
-                        long prompt = toLong(ev.getData().get("prompt"));
+                        // Continuation hops bill repeated prefixes. Calibrate this request against its original
+                        // input, while the shared token budget above still includes every billed hop.
+                        long prompt = toLong(ev.getData().getOrDefault("contextPrompt", ev.getData().get("prompt")));
                         if (summariser != null && prompt > 0) {
                             summariser.recordObservedPromptTokens(ctx, prompt,
                                 preparedRequest.get() == null ? req : preparedRequest.get());

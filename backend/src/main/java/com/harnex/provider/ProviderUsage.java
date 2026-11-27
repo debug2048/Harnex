@@ -45,8 +45,10 @@ final class ProviderUsage {
     }
 
     static ProviderTokenUsage gemini(JsonNode usage) {
+        // Gemini reports visible output and hidden thought tokens separately; both consume the output budget.
+        long thoughts = Math.max(0, usage.path("total_thought_tokens").asLong(0));
         return new ProviderTokenUsage(usage.path("total_input_tokens").asLong(0),
-            usage.path("total_output_tokens").asLong(0), usage.path("total_cached_tokens").asLong(0), 0,
-            usage.path("total_thought_tokens").asLong(0));
+            Math.max(0, usage.path("total_output_tokens").asLong(0)) + thoughts,
+            usage.path("total_cached_tokens").asLong(0), 0, thoughts);
     }
 }
