@@ -1,5 +1,8 @@
 package com.harnex.conversation;
 
+import com.harnex.model.ContextFragment;
+import com.harnex.model.HistoryReference;
+
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -13,7 +16,7 @@ final class ConversationHistoryDigest {
     private static final String PARTIAL = "\n> [Partial excerpt; consult the original source for omitted text.]";
 
     record Digest(String text, List<MessageRecord> sources, List<Quote> quotes) {
-        List<ContextEvidence.Fragment> fragments(String scope, String conversation) {
+        List<ContextFragment> fragments(String scope, String conversation) {
             return quotes.stream().map(quote -> quote.fragment(scope, conversation)).toList();
         }
     }
@@ -23,8 +26,8 @@ final class ConversationHistoryDigest {
             return "[" + role + " source=" + messageId + " revision=" + revision + "]\n> " + quote(text)
                 + (complete ? "" : PARTIAL);
         }
-        ContextEvidence.Fragment fragment(String scope, String conversation) {
-            return new ContextEvidence.Fragment(scope, new HistoryReference(conversation, messageId, null, revision), text, complete);
+        ContextFragment fragment(String scope, String conversation) {
+            return new ContextFragment(scope, new HistoryReference(conversation, messageId, null, revision), text, complete);
         }
     }
     private record Candidate(MessageRecord source, String label, int minChars, int minTokens) {}

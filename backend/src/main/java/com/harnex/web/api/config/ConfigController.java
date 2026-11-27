@@ -9,8 +9,8 @@ import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import com.harnex.config.ConfigControlService;
-import com.harnex.config.ConfigControlService.RevisionConflictException;
+import com.harnex.settings.ConfigControlService;
+import com.harnex.settings.ConfigControlService.RevisionConflictException;
 import com.harnex.provider.ProviderProbeService;
 
 /** Revisioned user configuration API. Workspace state uses dedicated Memory/Skill/Automation APIs. */

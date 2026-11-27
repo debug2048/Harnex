@@ -11,7 +11,7 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 @AllArgsConstructor
 @Builder
-public class ToolResult {
+public class ToolResult implements com.harnex.snapshot.SnapshotToolOutcome {
     private String callId;
     private String toolName;
     private boolean error;

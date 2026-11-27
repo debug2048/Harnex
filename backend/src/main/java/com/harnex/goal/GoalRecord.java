@@ -104,7 +104,7 @@ public record GoalRecord(
         FileAssertion assertion,
         String expected
     ) {
-        Criterion validated() {
+        public Criterion validated() {
             if (!Ids.isSafeCallId(criterionId) || type == null) {
                 throw new IllegalArgumentException("criterion id/type is required");
             }
@@ -158,7 +158,7 @@ public record GoalRecord(
                 Math.max(0, activeWallClockBudgetMs), null);
         }
 
-        Budget validated() {
+        public Budget validated() {
             if (maxGoalTurns < 0 || maxModelCalls < 0 || maxToolCalls < 0 || tokenBudget < 0
                 || !Double.isFinite(costBudget) || costBudget < 0
                 || activeWallClockBudgetMs < 0 || elapsedDeadline != null && elapsedDeadline <= 0) {
@@ -196,7 +196,7 @@ public record GoalRecord(
             return new RunDefaults(null, null, null, List.of(), "ask", null);
         }
 
-        RunDefaults validated() {
+        public RunDefaults validated() {
             if (permissionMode != null && !List.of("ask", "accept-edits", "yolo").contains(permissionMode)) {
                 throw new IllegalArgumentException("invalid Goal permissionMode");
             }
@@ -204,7 +204,7 @@ public record GoalRecord(
             return this;
         }
 
-        Map<String, Object> toView() {
+        public Map<String, Object> toView() {
             Map<String, Object> out = new LinkedHashMap<>();
             if (provider != null) out.put("provider", provider);
             if (model != null) out.put("model", model);

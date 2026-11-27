@@ -3,7 +3,7 @@ package com.harnex.provider;
 import java.util.Locale;
 import java.util.Set;
 import org.springframework.stereotype.Component;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 import com.harnex.execution.TextTarget;
 
 /** Freeze configured defaults before a Run is admitted, without probing or charging the upstream. */

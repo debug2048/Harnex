@@ -1,14 +1,18 @@
 package com.harnex.run;
 
 import java.util.Map;
-import com.harnex.contract.goal.GoalApiRequests;
 
 /** Optional control contract for executions that retain resumable steps. */
 public interface RunControls {
-    ControlResult cancel(String runId, GoalApiRequests.Control request);
-    ControlResult pause(String runId, GoalApiRequests.Control request);
-    ControlResult resume(String runId, GoalApiRequests.Control request);
-    ControlResult review(String runId, GoalApiRequests.Review request);
+    record Control(long revision, String clientRequestId, String interactionTarget) {
+        public Control(long revision, String clientRequestId) { this(revision, clientRequestId, null); }
+    }
+    record Review(long revision, String decision, String feedback, String clientRequestId) {}
+
+    ControlResult cancel(String runId, Control request);
+    ControlResult pause(String runId, Control request);
+    ControlResult resume(String runId, Control request);
+    ControlResult review(String runId, Review request);
 
     public record ControlResult(RunHandle run, Map<String, Object> view, boolean replayed, String rejectCode,
         String rejectMessage) {

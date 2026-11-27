@@ -1,4 +1,6 @@
 package com.harnex.workspace;
+import com.harnex.util.FileDiffRenderer;
+import com.harnex.snapshot.SnapshotModels;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -32,10 +34,10 @@ import org.springframework.stereotype.Service;
 
 import com.harnex.config.ProjectRuntime;
 import com.harnex.snapshot.SnapshotService;
-import com.harnex.snapshot.SnapshotService.FileSnapshotEntry;
-import com.harnex.snapshot.SnapshotService.RunFileDiff;
-import com.harnex.snapshot.SnapshotService.Snapshot;
-import com.harnex.tool.builtin.support.FileDiffRenderer.FileDiff;
+import com.harnex.snapshot.SnapshotModels.FileSnapshotEntry;
+import com.harnex.snapshot.SnapshotModels.RunFileDiff;
+import com.harnex.snapshot.SnapshotModels.Snapshot;
+import com.harnex.util.FileDiffRenderer.FileDiff;
 import com.harnex.process.ChildProcessEnvironment;
 import com.harnex.workspace.git.ReadOnlyGit;
 

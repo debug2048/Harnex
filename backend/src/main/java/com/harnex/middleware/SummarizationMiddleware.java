@@ -23,7 +23,7 @@ import com.harnex.config.AgentConfig;
 import com.harnex.config.ProjectRuntime;
 import com.harnex.conversation.ContextTokens;
 import com.harnex.conversation.ContinuationSummary;
-import com.harnex.conversation.HistoryReference;
+import com.harnex.model.HistoryReference;
 import com.harnex.core.AgentCtx;
 import com.harnex.core.ConversationContinuity;
 import com.harnex.execution.ScopeIdentity;

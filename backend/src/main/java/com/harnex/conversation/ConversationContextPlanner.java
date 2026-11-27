@@ -1,5 +1,8 @@
 package com.harnex.conversation;
 
+import com.harnex.model.ContextFragment;
+import com.harnex.model.HistoryReference;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -452,7 +455,7 @@ public final class ConversationContextPlanner implements AutoCloseable {
             target.model(), budget, evidence);
         String tail = factSnapshot(projectedFacts.text(), owner);
         List<HistoryReference> sources = new ArrayList<>(projectedFacts.sources());
-        List<ContextEvidence.Fragment> shown = new ArrayList<>(projectedFacts.fragments());
+        List<ContextFragment> shown = new ArrayList<>(projectedFacts.fragments());
         evidence.addAll(shown);
         if (!projectedFacts.text().isBlank()) blocks.add(block("registered-facts", owner == null ? request.parentMessageId() : owner.messageId(),
             projectedFacts.text(), true, projectedFacts.partial() ? "partial_fact_projection" : null, referenceCost(tail, target.model())));
@@ -636,7 +639,7 @@ public final class ConversationContextPlanner implements AutoCloseable {
         ConversationTextSnapshots.Target target, int[] recallRemaining, String projectionKey) {
         ChatMessage message = source.role() == MessageRecord.Role.USER ? ChatMessage.user(source.plainText()) : ChatMessage.assistant(source.plainText());
         message.setContextSources(List.of(new HistoryReference(context.conversationId(), source.messageId(), null, source.revision())));
-        List<ContextEvidence.Fragment> evidence = new ArrayList<>();
+        List<ContextFragment> evidence = new ArrayList<>();
         var frozen = source.role() == MessageRecord.Role.USER ? tail(context, projectionKey, source) : null;
         if (frozen == null && history != null && source.role() == MessageRecord.Role.USER && recallRemaining[0] >= 128) {
             var recall = history.restore(context.conversationId(), source.messageId(), target.model(), recallRemaining[0]);
@@ -893,7 +896,7 @@ public final class ConversationContextPlanner implements AutoCloseable {
         return new ProviderException(code, message, HttpExchangeState.Acceptance.NOT_SENT, null, 0);
     }
     private record Projected(MessageRecord source, List<ChatMessage> messages, List<Block> attachmentBlocks,
-        List<ContextEvidence.Fragment> evidence) {}
+        List<ContextFragment> evidence) {}
     public record Summary(String id, String policyVersion, List<String> sourceRefs, String text, SummaryFactCandidates.Parsed factCandidates) {
         public Summary(String id, String policyVersion, List<String> sourceRefs, String text) { this(id, policyVersion, sourceRefs, text, null); }
     }

@@ -1,5 +1,7 @@
 package com.harnex.conversation;
 
+import com.harnex.model.HistoryReference;
+
 import java.util.Map;
 import java.util.Objects;
 import org.springframework.stereotype.Component;

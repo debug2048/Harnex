@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { createBoundedLogStream } from './bounded-log.mjs';
 import { randomUUID } from 'node:crypto';
 import { finished } from 'node:stream/promises';
+import { probeRuntimeReady, runtimeChildExited, waitForRuntimeReady } from './runtime-lifecycle.mjs';
 import {
   attachTrustedRuntime, claimDomainOwnerSync, ensurePrivateDirectory, isDomainOwnerAlive, isPidAlive,
   personalRuntimeDomain, publishDomainManifestSync, readJsonSync, releaseDomainOwnerSync,
@@ -30,6 +31,8 @@ export class PersonalRuntime {
     this.sessionRefresh = null;
     this.child = null;
     this.opening = null;
+    this.closing = null;
+    this.startupAbort = null;
     this.failureMessage = null;
   }
 
@@ -71,33 +74,43 @@ export class PersonalRuntime {
   }
 
   async open() {
+    if (this.closing) await this.closing;
     if (this.opening) return this.opening;
-    this.opening = this.openInner().catch(error => {
+    const startup = new AbortController();
+    this.startupAbort = startup;
+    this.opening = this.openInner(startup.signal).catch(error => {
       this.session = null;
-      this.change('FAILED', error.message);
+      if (!startup.signal.aborted) this.change('FAILED', error.message);
       throw error;
-    }).finally(() => { this.opening = null; });
+    }).finally(() => { this.opening = null; if (this.startupAbort === startup) this.startupAbort = null; });
     return this.opening;
   }
 
-  async openInner() {
+  async openInner(signal) {
+    const requireCurrent = () => { if (signal.aborted) throw new Error('Personal Runtime startup was cancelled'); };
     const paths = this.paths;
     if (this.session) {
       const session = await this.attach(paths.manifestFile);
+      requireCurrent();
       this.setSession(session);
       this.change('READY');
       return this.view();
     }
+    if (this.child) await this.closeInner(); // A failed prior child must cross the exit barrier before reopening.
+    requireCurrent();
     this.change('OPENING');
     ensurePrivateDirectory(paths.dir);
     const deadline = Date.now() + this.timeoutMs;
     // A different host may be booting the shared process. Wait for its verified manifest;
     // never claim ownership from a live host just because its HTTP endpoint is not ready.
     while (true) {
+      requireCurrent();
       const owner = readJsonSync(paths.ownerFile, null);
       if (owner && isDomainOwnerAlive(owner)) {
         if (existsSync(paths.manifestFile)) {
-          this.setSession(await this.attach(paths.manifestFile));
+          const session = await this.attach(paths.manifestFile);
+          requireCurrent();
+          this.setSession(session);
           if (this.session.manifest.runtimeProfile !== 'PERSONAL'
               || this.session.manifest.scopeId !== paths.scopeId) throw new Error('personal Runtime identity mismatch');
           this.change('READY');
@@ -117,6 +130,7 @@ export class PersonalRuntime {
     let startupLog, portLease, startedChild;
     try {
       portLease = await this.reservePort();
+      requireCurrent();
       const { port } = portLease;
       ensurePrivateDirectory(paths.logDir);
       const log = createBoundedLogStream(`${paths.logDir}/runtime.log`);
@@ -124,31 +138,32 @@ export class PersonalRuntime {
       const child = await this.launch({ paths, port, instanceId, log });
       startedChild = child;
       this.child = child;
-      child.once('exit', () => {
+      child.once('close', () => {
         portLease.release();
         log.end();
+      });
+      child.once('exit', () => {
         if (this.child !== child) return;
-        this.child = null;
+        const unexpected = this.lifecycle === 'READY' && !this.closing;
         this.session = null;
         unpublishDomainManifestSync(paths);
-        releaseDomainOwnerSync(paths, this.ownerInstanceId);
+        // Confirm cleanup automatically after a crash so another live host can recover personal space.
+        // close still retains the captured child/lease if its process barrier fails.
+        if (unexpected) void this.close('Personal Runtime exited').catch(error => this.change('FAILED', error.message));
         if (this.lifecycle !== 'CLOSING') this.change('FAILED', 'Personal Runtime exited');
       });
       let spawnError;
       child.once('error', error => { spawnError = error; });
+      const ready = await waitForRuntimeReady({ timeoutMs: Math.max(0, deadline - Date.now()), signal,
+        current: () => this.child === child, exited: () => runtimeChildExited(child) || Boolean(spawnError),
+        probe: (timeoutMs, signal) => probeRuntimeReady(port, { scopeId: paths.scopeId, instanceId,
+          runtimeProfile: 'PERSONAL', runtimeDomainId: paths.id, projectRoot: null }, { timeoutMs, signal }),
+      });
+      if (ready !== 'ready') throw spawnError || new Error(`Personal Runtime startup ${ready}; see its runtime log`);
       while (Date.now() < deadline) {
-        if (spawnError) throw spawnError;
-        if (child.exitCode !== null || child.signalCode !== null || this.child !== child) {
-          throw new Error('Personal Runtime exited before readiness; see its runtime log');
-        }
+        requireCurrent();
+        if (runtimeChildExited(child) || this.child !== child) throw new Error('Personal Runtime exited before readiness');
         try {
-          const response = await fetch(`http://127.0.0.1:${port}/api/v1/scope`, { signal: AbortSignal.timeout(1500) });
-          if (response.ok) {
-            const scope = await response.json();
-            if (scope.scopeId !== paths.scopeId || scope.instanceId !== instanceId || scope.runtimeProfile !== 'PERSONAL'
-                || scope.runtimeDomainId !== paths.id || scope.projectRoot != null) {
-              throw Object.assign(new Error('Personal Runtime readiness identity mismatch'), { fatal: true });
-            }
             publishDomainManifestSync(paths, {
               schemaVersion: 3, runtimeProfile: 'PERSONAL', scopeId: paths.scopeId, canonicalRoot: null,
               runtimeDomainId: paths.id, ownerKind: paths.ownerKind, ownerPid: process.pid,
@@ -156,41 +171,59 @@ export class PersonalRuntime {
               endpoint: `http://127.0.0.1:${port}`, lifecycle: 'READY', protocolVersion: '1.0',
               bootTokenFile: paths.bootTokenFile, configRevision: this.configRevision(), publishedAt: new Date().toISOString(),
             });
-            this.setSession(await this.attach(paths.manifestFile));
+            const session = await this.attach(paths.manifestFile);
+            requireCurrent();
+            if (runtimeChildExited(child) || this.child !== child || Date.now() >= deadline) {
+              throw Object.assign(new Error('Personal Runtime startup was superseded or timed out'), { fatal: true });
+            }
+            this.setSession(session);
             this.change('READY');
             return this.view();
-          }
-        } catch (error) { if (error.fatal) throw error; }
+        } catch (error) {
+          unpublishDomainManifestSync(paths);
+          if (signal.aborted || error.fatal) throw error;
+        }
         await delay(200);
       }
       throw new Error('Personal Runtime did not become ready in time');
     } catch (error) {
-      if (this.child) await this.close();
-      else {
-        if (startupLog) {
-          const closed = finished(startupLog).catch(() => {});
-          startupLog.end();
-          await closed;
-        }
-        releaseDomainOwnerSync(paths, this.ownerInstanceId);
+      if (this.child) await this.closeInner();
+      if (startupLog) {
+        const closed = finished(startupLog).catch(() => {});
+        startupLog.end();
+        await closed;
       }
+      releaseDomainOwnerSync(paths, this.ownerInstanceId);
       throw error;
     } finally {
       if (!startedChild || !isPidAlive(startedChild.pid)) portLease?.release();
     }
   }
 
-  async close() {
+  close(failureMessage = null) {
+    if (this.closing) return this.closing;
+    this.startupAbort?.abort();
+    const opening = this.opening;
+    this.closing = (async () => {
+      // The cancelled startup cleans its captured child; it never calls this joining method.
+      try { await opening; } catch {}
+      await this.closeInner(failureMessage);
+    })().finally(() => { this.closing = null; });
+    return this.closing;
+  }
+
+  async closeInner(failureMessage = null) {
     // An attached client has no process or lease ownership, even when the shared Runtime is idle.
-    if (!this.child) { this.session = null; this.change('CLOSED'); return; }
+    if (!this.child) { this.session = null; this.change(failureMessage ? 'FAILED' : 'CLOSED', failureMessage); return; }
     this.change('CLOSING');
     const child = this.child;
+    unpublishDomainManifestSync(this.paths);
     await this.stop(child, this.session, this.paths);
     if (isPidAlive(child.pid)) throw new Error('Personal Runtime did not exit; ownership retained');
     this.child = null;
     this.session = null;
     unpublishDomainManifestSync(this.paths);
     releaseDomainOwnerSync(this.paths, this.ownerInstanceId);
-    this.change('CLOSED');
+    this.change(failureMessage ? 'FAILED' : 'CLOSED', failureMessage);
   }
 }

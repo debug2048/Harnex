@@ -8,7 +8,7 @@ rust-version = "1.88"
 license = "Apache-2.0"
 
 # The Tauri host keeps its runtime dependencies minimal: it serves the bundled Vue SPA,
-# spawns the JRE+jar, TCP-polls the Runtime and projects workspace lifecycle to that trusted
+# spawns the JRE+jar, verifies Runtime identity/readiness through host-runtime and projects lifecycle to that trusted
 # SPA. The native folder dialog is invoked only by the app-defined workspace picker command;
 # no general filesystem or shell plugin permission is exposed. See docs/04_部署方案.md.
 

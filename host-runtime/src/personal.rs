@@ -163,6 +163,9 @@ impl PersonalRuntime {
         let mut owned = Self { scope_id, instance_id, endpoint, credentials: SessionCredential::fixed(String::new()), domain_dir,
             owner_instance_id, supervisor_token, child: Some(child) };
         let client = http_client()?;
+        let readiness_client = crate::lifecycle::probe_client()?;
+        let expected = crate::lifecycle::RuntimeIdentity { scope_id: owned.scope_id.clone(), instance_id: owned.instance_id.clone(),
+            runtime_profile: "PERSONAL".into(), runtime_domain_id: "personal".into(), project_root: None };
         let mut last_error = String::new();
         while Instant::now() < deadline {
             if let Some(status) = owned.child.as_mut().unwrap().try_wait().map_err(err)? {
@@ -174,6 +177,14 @@ impl PersonalRuntime {
             match handshake(&client, &owned.endpoint, &owned.scope_id, &owned.instance_id,
                 &owned.domain_dir, &owned.domain_dir.join("boot-token")) {
                 Ok(credentials) => {
+                    if !crate::lifecycle::probe_runtime_ready(&readiness_client, &owned.endpoint, &expected,
+                        deadline.saturating_duration_since(Instant::now())) {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    if owned.child.as_mut().unwrap().try_wait().map_err(err)?.is_some() || Instant::now() >= deadline {
+                        return Err("Personal Runtime exited or timed out during the startup handshake".into());
+                    }
                     owned.credentials = credentials;
                     let manifest = json!({"schemaVersion":3,"runtimeProfile":"PERSONAL","canonicalRoot":Value::Null,
                         "scopeId":owned.scope_id,"instanceId":owned.instance_id,"runtimeDomainId":"personal",
@@ -276,14 +287,19 @@ fn handshake(client: &Client, endpoint: &str, scope_id: &str, instance_id: &str,
 impl Drop for PersonalRuntime {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else { return; };
+        // Attached instances return above. Only this exact owner may withdraw discovery.
+        if read_json(&self.domain_dir.join("owner.json")).ok()
+            .is_some_and(|owner| owner["ownerInstanceId"] == self.owner_instance_id) {
+            let _ = fs::remove_file(self.domain_dir.join("domain.json"));
+        }
         if let Ok(client) = Client::builder().no_proxy().timeout(Duration::from_secs(12)).build() {
             let _ = client.post(format!("{}/api/v1/admin/drain?timeoutMs=10000", self.endpoint))
                 .header("X-Harnex-Supervisor-Token", &self.supervisor_token).send();
         }
-        if child.try_wait().ok().flatten().is_none() { crate::terminate_transport(&mut child); }
-        let _ = child.wait();
-        let _ = fs::remove_file(self.domain_dir.join("domain.json"));
-        release_owner(&self.domain_dir, &self.owner_instance_id);
+        match crate::lifecycle::stop_owned_child(&mut child, &crate::lifecycle::StopPolicy::default()) {
+            Ok(_) => release_owner(&self.domain_dir, &self.owner_instance_id),
+            Err(error) => eprintln!("Personal Runtime shutdown: {error}"),
+        }
     }
 }
 
@@ -492,6 +508,7 @@ mod tests {
                 if mode == "auth-rejected" { status = "401 Unauthorized"; }
             }
             let data = if request.contains("/api/v1/scope") { json!({"scopeId":scope,"instanceId":instance,"runtimeProfile":"PERSONAL","runtimeDomainId":"personal","projectRoot":Value::Null}) }
+                else if request.contains("/actuator/health/readiness") { json!({"status":"UP"}) }
                 else if request.contains("/api/v1/protocol") { json!({"version":if mode == "wrong-protocol" { "2.0" } else { "1.0" }}) }
                 else if request.contains("/api/v1/auth/boot-token") { json!({"token":"fixture-session"}) }
                 else { json!({}) };

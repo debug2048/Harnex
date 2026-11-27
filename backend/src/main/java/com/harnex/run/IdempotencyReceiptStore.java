@@ -92,11 +92,7 @@ public class IdempotencyReceiptStore {
     }
 
     public static String requestHash(Object request) {
-        try {
-            return hex(sha256(M.writeValueAsBytes(request)));
-        } catch (IOException failure) {
-            throw new IllegalArgumentException("unable to hash idempotent request", failure);
-        }
+        return com.harnex.util.JsonFingerprint.sha256(request);
     }
 
     /** Remove every receipt in one operation/target scope when its owning resource is deleted. */

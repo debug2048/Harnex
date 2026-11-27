@@ -6,12 +6,14 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { finished } from 'node:stream/promises'
 import { cfg, buildProxyArgs } from '../util/config'
 import { log, getLog } from '../util/log'
 import { EditorBridgeConnection } from '../bridge/EditorBridgeServer'
 import { workspaceIdentity } from './workspaceIdentity'
 import { AttachedRuntime, AttachmentChangedError, attachProjectRuntime, assertAttachmentCurrent, attachmentRequest, discoverProjectRuntimes, reconnectAttachedWorkspace } from './attachedRuntime'
 import { AttachBinding, AttachBindingStore } from './attachBinding'
+import { probeRuntimeReady, runtimeChildExited, stopOwnedRuntime, stopRuntime, waitForRuntimeReady } from '../../../bin/lib/runtime-lifecycle.mjs'
 
 export type RuntimeState = 'stopped' | 'starting' | 'running' | 'error'
 
@@ -46,6 +48,7 @@ export class RuntimeManager implements vscode.Disposable {
   private readonly workspaceSubscription: vscode.Disposable
   private runtimeControlToken: string | undefined
   private runtimeLog: fs.WriteStream | undefined
+  private runtimeLogClosing: Promise<void> | undefined
   private readonly ownerInstanceId = randomUUID()
   readonly runtimeDomainId: string
   readonly runtimeDomainDir: string
@@ -244,7 +247,7 @@ export class RuntimeManager implements vscode.Disposable {
     await pending?.catch(() => {})
   }
 
-  private setState(s: RuntimeState): void {
+  private setState(s: RuntimeState, lifecycle = { stopped: 'CLOSED', starting: 'OPENING', running: 'READY', error: 'FAILED' }[s]): void {
     if (s === 'starting' || s === 'running') this.lastError_ = ''
     if (s === 'error') this.connectionAbort.abort()
     if (s === 'running' && this.connectionAbort.signal.aborted) {
@@ -252,7 +255,6 @@ export class RuntimeManager implements vscode.Disposable {
       this.connectionGeneration++
     }
     this.state = s
-    const lifecycle = { stopped: 'CLOSED', starting: 'OPENING', running: 'READY', error: 'FAILED' }[s]
     if (this.domainClaimed) this.persistDomainState(lifecycle)
     this.stateEmitter.fire(s)
   }
@@ -534,32 +536,37 @@ export class RuntimeManager implements vscode.Disposable {
       const logDir = path.join(this.runtimeDomainDir, 'logs')
       fs.mkdirSync(logDir, { recursive: true })
       this.runtimeLog = fs.createWriteStream(path.join(logDir, 'runtime.log'), { flags: 'a' })
+      this.runtimeLog.on('error', error => log(`runtime log error: ${error.message}`))
       child.stdout?.on('data', (d: Buffer) => { out.append(d.toString()); this.runtimeLog?.write(d) })
       child.stderr?.on('data', (d: Buffer) => { out.append(d.toString()); this.runtimeLog?.write(d) })
       child.on('error', err => {
         spawnFailure = err
+        if (this.child !== child || generation !== this.connectionGeneration) return
         this.lastError_ = `Runtime 启动失败：${err.message}`
         log(`runtime spawn error: ${err.message}`)
         this.setState('error')
-        this.releaseDomain()
       })
-      child.on('exit', (code, signal) => {
+      child.on('exit', async (code, signal) => {
+        if (this.child !== child) return
         const wasRunning = this.state === 'running'
         log(`runtime exited code=${code} signal=${signal}`)
-        this.child = undefined
         this.ensurePromise = undefined
         this.unpublishManifest()
-        this.runtimeLog?.end()
-        this.runtimeLog = undefined
-        if (this.userStopped) {
-          this.setState('stopped')
-          this.releaseDomain()
-          return
-        }
+        await this.closeRuntimeLog()
+        if (this.child !== child) return
+        // stopInternal owns the exit barrier. Startup failures are cleaned by spawnRuntime's catch.
+        if (this.userStopped || !wasRunning) return
         this.lastError_ = wasRunning && this.restartedOnce ? 'Runtime 连续退出，已停止自动重启，请查看日志。'
           : `Runtime 已退出（code=${code ?? signal ?? 'unknown'}）。`
         this.setState('error')
+        try { await stopOwnedRuntime(child, { forceFirst: true }) }
+        catch { log(`runtime pid ${child.pid} descendants did not exit; Domain ownership retained`); return }
+        if (this.child !== child) return
+        this.child = undefined
+        this.spawned = false
+        this.runtimeControlToken = undefined
         this.releaseDomain()
+        if (this.userStopped || generation !== this.connectionGeneration) return
         if (wasRunning && !this.restartedOnce) {
           this.restartedOnce = true
           log('runtime crashed — restarting once in 5s')
@@ -573,15 +580,19 @@ export class RuntimeManager implements vscode.Disposable {
       })
 
       const startTimeoutMs = runtimeStartTimeoutMs()
-      const ok = await waitHealthy(this.baseUrl_, startTimeoutMs,
-        () => this.userStopped || generation !== this.connectionGeneration || child.exitCode !== null || spawnFailure !== undefined, this.workspaceId_, this.instanceId_)
-      if (!ok) {
+      const ready = await waitForRuntimeReady({ timeoutMs: startTimeoutMs, signal: this.connectionAbort.signal,
+        current: () => !this.userStopped && generation === this.connectionGeneration && this.child === child,
+        exited: () => runtimeChildExited(child) || spawnFailure !== undefined,
+        probe: (timeoutMs, signal) => probeRuntimeReady(port, { scopeId: this.workspaceId_, instanceId: this.instanceId_,
+          runtimeProfile: 'PROJECT', runtimeDomainId: this.runtimeDomainId, projectRoot: cwd }, { timeoutMs, signal }),
+      })
+      if (ready !== 'ready') {
         throw new Error(spawnFailure
           ? `Harnex runtime could not start: ${spawnFailure.message}`
           : `Harnex runtime did not become healthy on ${this.baseUrl_} within ${Math.round(startTimeoutMs / 1000)}s `
             + '(see Harnex output)')
       }
-      if (this.userStopped || generation !== this.connectionGeneration) throw new Error('Runtime 启动已取消。')
+      if (this.userStopped || generation !== this.connectionGeneration || this.child !== child || runtimeChildExited(child)) throw new Error('Runtime 启动已取消。')
       log(`runtime healthy at ${this.baseUrl_}`)
       this.publishManifest(child.pid!, cwd, env.HARNEX_SCOPE_ID!, env.HARNEX_INSTANCE_ID!, port)
       if (this.restartedOnce) {
@@ -787,6 +798,19 @@ export class RuntimeManager implements vscode.Disposable {
     return this.stopPromise
   }
 
+  private closeRuntimeLog(): Promise<void> {
+    if (this.runtimeLogClosing) return this.runtimeLogClosing
+    const stream = this.runtimeLog
+    this.runtimeLog = undefined
+    if (!stream) return Promise.resolve()
+    const closing = finished(stream).catch(() => {}).finally(() => {
+      if (this.runtimeLogClosing === closing) this.runtimeLogClosing = undefined
+    })
+    this.runtimeLogClosing = closing
+    stream.end()
+    return closing
+  }
+
   private async stopInternal(): Promise<void> {
     this.userStopped = true
     this.connectionAbort.abort()
@@ -798,19 +822,21 @@ export class RuntimeManager implements vscode.Disposable {
     if (this.stabilityTimer) clearTimeout(this.stabilityTimer)
     this.stabilityTimer = undefined
     this.ensurePromise = undefined
-    this.setState('stopped')
+    if (this.domainClaimed) this.unpublishManifest()
+    this.setState('stopped', 'DRAINING')
     if (this.attached) {
       const attached = this.attached
       this.attached = undefined
-      await attachmentRequest(attached, this.clientId, `/api/v1/ide/clients/${this.clientId}`, { method: 'DELETE', signal: AbortSignal.timeout(2500) }).catch(() => {})
+      await stopRuntime({ ownership: 'attached', detach: async () => {
+        await attachmentRequest(attached, this.clientId, `/api/v1/ide/clients/${this.clientId}`, { method: 'DELETE', signal: AbortSignal.timeout(2500) }).catch(() => {})
+      } })
       this.baseUrl_ = ''; this.workspaceId_ = ''; this.instanceId_ = ''
       this.setState('stopped')
       return
     }
     const child = this.child
-    this.unpublishManifest()
-    if (this.domainClaimed) this.persistDomainState('DRAINING')
-    if (!child || child.exitCode !== null || !child.pid) {
+    if (!child) {
+      await this.closeRuntimeLog()
       this.child = undefined
       this.spawned = false
       this.runtimeControlToken = undefined
@@ -818,33 +844,26 @@ export class RuntimeManager implements vscode.Disposable {
       this.releaseDomain()
       return
     }
-    const exited = new Promise<void>(res => child.once('exit', () => res()))
-    // Match every other client: DRAIN active runs before closing the sole workspace JVM.
-    if (this.baseUrl_) {
-      try {
-        await fetch(`${this.baseUrl_}/api/v1/admin/drain?timeoutMs=30000`, {
-          method: 'POST',
-          headers: this.runtimeControlToken
-            ? { 'X-Harnex-Supervisor-Token': this.runtimeControlToken }
-            : {},
-          signal: AbortSignal.timeout(32_000),
-        })
-      } catch { /* process-tree close below is the final backstop */ }
-    }
-    if (process.platform === 'win32' && child.pid) {
-      // SIGTERM is a hard kill on Windows anyway; taskkill /T also reaps the process tree.
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
-    } else {
-      signalProcessGroup(child, 'SIGTERM')
-      setTimeout(() => { if (child.exitCode === null) signalProcessGroup(child, 'SIGKILL') }, 3000)
-    }
-    await Promise.race([exited, new Promise<void>(res => setTimeout(res, 5000))])
-    if (child.exitCode !== null) {
+    try {
+      await stopOwnedRuntime(child, { graceMs: 3000, forceMs: 2000,
+        drain: async () => {
+          if (!this.baseUrl_) return
+          const response = await fetch(`${this.baseUrl_}/api/v1/admin/drain?timeoutMs=30000`, {
+            method: 'POST',
+            headers: this.runtimeControlToken ? { 'X-Harnex-Supervisor-Token': this.runtimeControlToken } : {},
+            signal: AbortSignal.timeout(32_000),
+          })
+          await response.body?.cancel()
+        },
+        phase: phase => { if (this.domainClaimed) this.persistDomainState(phase) },
+      })
+      if (this.child === child) this.child = undefined
+      await this.closeRuntimeLog()
       this.runtimeControlToken = undefined
       this.spawned = false
       this.setState('stopped')
       this.releaseDomain()
-    } else {
+    } catch {
       this.lastError_ = '原 Runtime 尚未退出，请查看日志后重试。'
       this.setState('error')
       log(`runtime pid ${child.pid ?? 'unknown'} did not exit; Domain ownership retained`)
@@ -855,15 +874,6 @@ export class RuntimeManager implements vscode.Disposable {
     this.workspaceSubscription.dispose()
     void this.stop()
     this.stateEmitter.dispose()
-  }
-}
-
-function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (!child.pid) return
-  try {
-    process.kill(-child.pid, signal)
-  } catch {
-    try { child.kill(signal) } catch { /* already exited */ }
   }
 }
 
@@ -969,28 +979,6 @@ function freePort(): Promise<number> {
     })
     srv.on('error', reject)
   })
-}
-
-async function probe(baseUrl: string, workspaceId: string, instanceId: string): Promise<boolean> {
-  try {
-    const response = await fetch(`${baseUrl}/api/v1/protocol`, {
-      signal: AbortSignal.timeout(2000),
-    })
-    return (response.ok || response.status === 401)
-      && response.headers.get('x-harnex-scope-id') === workspaceId
-      && response.headers.get('x-harnex-instance-id') === instanceId
-  } catch { return false }
-}
-
-async function waitHealthy(baseUrl: string, timeoutMs: number, dead: () => boolean,
-  workspaceId: string, instanceId: string): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (dead()) return false
-    if (await probe(baseUrl, workspaceId, instanceId)) return true
-    await new Promise(res => setTimeout(res, 500))
-  }
-  return false
 }
 
 function pidAlive(pid: number): boolean {

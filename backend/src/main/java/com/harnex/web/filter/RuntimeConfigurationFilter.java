@@ -12,7 +12,7 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 
 /** Each authenticated API operation sees one coherent settings snapshot. */
 @Configuration

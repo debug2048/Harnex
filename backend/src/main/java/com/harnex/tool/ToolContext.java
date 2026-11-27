@@ -1,4 +1,6 @@
 package com.harnex.tool;
+import com.harnex.snapshot.SnapshotCaptureContext;
+import com.harnex.snapshot.SnapshotModels;
 
 import java.util.function.Consumer;
 import java.util.Set;
@@ -54,7 +56,7 @@ public class ToolContext {
     private String toolCallId;
     /** Exact local tool names offered for this model call; null only for legacy/non-agent callers. */
     private Set<String> advertisedTools;
-    private SnapshotService.SnapshotCaptureContext snapshotContext;
+    private SnapshotCaptureContext snapshotContext;
     /** Exact call ids admitted through the YELLOW-zone approval gate. Consumed by forToolCall(). */
     private final Set<String> outsideWriteApprovals = ConcurrentHashMap.newKeySet();
     private boolean outsideWriteApproved;

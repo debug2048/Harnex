@@ -16,7 +16,7 @@ public final class ContinuationSummary {
     private ContinuationSummary() {}
     public static final String SCHEMA_VERSION = "continuation-v2";
     /** Enough room for all six headings and explicit non-empty omission markers. */
-    public static final int MIN_MAX_CHARS = 256;
+    public static final int MIN_MAX_CHARS = com.harnex.config.AgentConfig.Summarizer.MIN_MAX_CHARS;
     public static final List<String> HEADINGS = List.of("Current user objective", "Work completed",
         "Important findings and decisions", "Open work", "Other historical user requests", "Context to preserve");
     public static String instructions() {

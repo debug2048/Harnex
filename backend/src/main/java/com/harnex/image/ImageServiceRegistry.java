@@ -1,5 +1,7 @@
 package com.harnex.image;
 
+import com.harnex.config.ImageServiceConfig;
+
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -148,7 +150,7 @@ public final class ImageServiceRegistry {
         if (caps.qualities().isEmpty() || caps.formats().isEmpty() || caps.backgrounds().isEmpty()) {
             throw new ImageServiceException("image_configuration_invalid", "The declared image parameters have no values supported by this protocol");
         }
-        ImageSpec.Parameters defaults = entry.getDefaults() == null ? new ImageSpec.Parameters(1, "auto", "auto", "png", "auto") : entry.getDefaults();
+        ImageSpec.Parameters defaults = entry.getDefaults() == null ? new ImageSpec.Parameters(1, "auto", "auto", "png", "auto") : configuredDefaults(entry);
         String fingerprint = IdempotencyReceiptStore.requestHash(Map.of("base", base, "keyVersion", resolvedKey == null ? "" : resolvedKey,
             "proxy", ""));
         Map<String, Object> hashInput = new LinkedHashMap<>();
@@ -159,6 +161,10 @@ public final class ImageServiceRegistry {
         return new Resolved(new ImageServiceSnapshot(snapshotId, id, label(id, entry), profile, model, main, fingerprint, defaults, caps,
             Math.max(1000, Math.min(30 * 60_000, entry.getTimeoutMillis())), entry.getPricing()), new Connection(base, resolvedKey, null));
     }
+    private static ImageSpec.Parameters configuredDefaults(ImageServiceConfig entry) {
+        var defaults = entry.getDefaults();
+        return defaults == null ? null : new ImageSpec.Parameters(defaults.count(), defaults.size(), defaults.quality(), defaults.format(), defaults.background());
+    }
     private Map<String, ImageServiceConfig> configured() { return config.getImageServices() == null ? Map.of() : config.getImageServices(); }
     private String defaultId() {
         if (!blank(config.getDefaultImageService())) return config.getDefaultImageService();
@@ -166,7 +172,7 @@ public final class ImageServiceRegistry {
     }
     private static ServiceView unavailable(String id, ImageServiceConfig entry, State state, String code, String message) {
         return new ServiceView(id, label(id, entry), entry == null ? null : entry.getProfile(), entry == null ? null : entry.getModel(),
-            entry == null ? null : entry.getMainModel(), state, false, code, message, 0, null, entry == null ? null : entry.getDefaults());
+            entry == null ? null : entry.getMainModel(), state, false, code, message, 0, null, entry == null ? null : configuredDefaults(entry));
     }
     private static String label(String id, ImageServiceConfig entry) {
         return entry == null ? id : !blank(entry.getLabel()) ? entry.getLabel() : !blank(entry.getModel()) ? entry.getModel() : "Image model";

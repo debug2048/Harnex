@@ -1,6 +1,7 @@
 package com.harnex.web.api.agent;
 
 import com.harnex.auth.ClientIdentity;
+import com.harnex.web.api.run.RunControlMapper;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.springframework.http.ResponseEntity;
@@ -10,47 +11,41 @@ import com.harnex.execution.ExecutionSpec;
 import com.harnex.run.RunControls;
 import com.harnex.contract.goal.GoalApiRequests;
 import com.harnex.contract.run.RunView;
-import com.harnex.run.RunCoordinator;
+import com.harnex.application.run.RunCommands;
 
 @RestController
 @ProjectRuntime
 @RequestMapping("/api/v1/runs")
 public final class AgentRunControlsController {
-    private final RunControls goals;
-    private final RunCoordinator runs;
-    public AgentRunControlsController(RunControls goals, RunCoordinator runs) {
-        this.goals = goals; this.runs = runs;
-    }
+    private final RunCommands commands;
+    public AgentRunControlsController(RunCommands commands) { this.commands = commands; }
 
     @PostMapping("/{runId}/pause")
     public ResponseEntity<?> pause(@PathVariable String runId,
         @RequestBody GoalApiRequests.Control request) {
-        return control(runId, () -> goals.pause(runId, request));
+        return control(runId, () -> commands.pause(runId, RunControlMapper.command(request)));
     }
 
     @PostMapping("/{runId}/resume")
     public ResponseEntity<?> resume(@PathVariable String runId,
         @RequestBody GoalApiRequests.Control request) {
-        return control(runId, () -> goals.resume(runId, request));
+        return control(runId, () -> commands.resume(runId, RunControlMapper.command(request)));
     }
 
     @PostMapping("/{runId}/review")
     public ResponseEntity<?> review(@PathVariable String runId,
         @RequestBody GoalApiRequests.Review request) {
-        return control(runId, () -> goals.review(runId, request));
+        return control(runId, () -> commands.review(runId, RunControlMapper.command(request)));
     }
 
     private ResponseEntity<?> control(String runId,
         Supplier<RunControls.ControlResult> action) {
-        var run = runs.get(runId);
-        if (run != null && run.getExecutionSpec().kind() != ExecutionSpec.Kind.AGENT) {
-            return ResponseEntity.status(409).body(err("unsupported_control", "This control is only available for Agent executions"));
-        }
         try {
             RunControls.ControlResult result = action.get();
             if (result.accepted()) return ResponseEntity.ok(RunView.from(result.view(), ClientIdentity.actor()));
             int status = switch (result.rejectCode() == null ? "" : result.rejectCode()) {
                 case "run_not_found" -> 404;
+                case "unsupported_control", "workspace_required" -> 409;
                 case "runtime_draining", "executor_saturated" -> 503;
                 case "revision_conflict", "idempotency_conflict", "invalid_run_state", "criteria_changed", "run_busy",
                     "thread_busy", "not_goal_run" -> 409;

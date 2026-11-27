@@ -21,7 +21,7 @@ import org.springframework.stereotype.Service;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.harnex.config.AgentConfig;
-import com.harnex.config.ConfigControlService;
+import com.harnex.settings.ConfigControlService;
 import com.harnex.model.ChatMessage;
 import com.harnex.net.HttpClients;
 import com.harnex.net.HttpExchangeState;

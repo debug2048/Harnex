@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.harnex.conversation.RequestContextOverlay;
+import com.harnex.model.RequestContextOverlay;
 import com.harnex.model.ChatMessage;
 import com.harnex.model.ToolCall;
 import com.harnex.tool.ToolResult;

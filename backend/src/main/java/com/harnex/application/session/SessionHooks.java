@@ -13,7 +13,7 @@ import com.harnex.attachment.UploadService;
 import com.harnex.application.run.RunInputService;
 import com.harnex.config.AgentConfig;
 import com.harnex.config.ProjectRuntime;
-import com.harnex.goal.GoalResourceService;
+import com.harnex.application.goal.GoalResourceService;
 import com.harnex.core.PlanModeService;
 import com.harnex.core.PlanReviewService;
 import com.harnex.safety.FileAccessTracker;

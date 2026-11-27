@@ -227,7 +227,19 @@ public abstract class AbstractHttpProvider implements ModelProvider, AutoCloseab
      */
     protected ProviderException readSseStream(Call call, long ttftMs, AtomicBoolean firstContentSeen,
         String ioErrorCode, Runnable onHttpOk, DataLineHandler onData) {
+        return readSseStreamResult(call, ttftMs, firstContentSeen, ioErrorCode, onHttpOk, onData).failure();
+    }
+
+    protected enum SseEnding { EOF, DONE, HANDLER, FAILED }
+    protected record SseReadResult(ProviderException failure, SseEnding ending, java.util.function.BooleanSupplier cancelled) {
+        boolean cancellationRequested() { return cancelled.getAsBoolean(); }
+    }
+
+    /** Dialects can distinguish a real terminal sentinel from EOF while sharing cancellation and timeout ownership. */
+    protected SseReadResult readSseStreamResult(Call call, long ttftMs, AtomicBoolean firstContentSeen,
+        String ioErrorCode, Runnable onHttpOk, DataLineHandler onData) {
         ProviderException pendingErr = null;
+        SseEnding ending = SseEnding.FAILED;
         CallCancellation cancellation = new CallCancellation(call::cancel);
         AtomicBoolean watchdogFired = new AtomicBoolean();
         ScheduledFuture<?> ttftWatchdog = STREAM_TTFT_EXEC.schedule(() -> {
@@ -257,12 +269,15 @@ public abstract class AbstractHttpProvider implements ModelProvider, AutoCloseab
                         continue;
                     }
                     if ("[DONE]".equals(payload)) {
+                        ending = SseEnding.DONE;
                         break; // OpenAI sentinel; Anthropic/Responses never send it (harmless)
                     }
                     if (onData.onData(payload)) {
+                        ending = SseEnding.HANDLER;
                         break;
                     }
                 }
+                if (line == null) ending = SseEnding.EOF;
             }
         } catch (SocketTimeoutException ste) {
             pendingErr = ProviderException.fromCause("timeout", ste);
@@ -299,7 +314,7 @@ public abstract class AbstractHttpProvider implements ModelProvider, AutoCloseab
             if (exchange != null) exchange.outputReceived();
         }
         ProviderCallScope.exchange(call.request().tag(HttpExchangeState.class));
-        return withExchange(pendingErr, call);
+        return new SseReadResult(withExchange(pendingErr, call), ending, cancellation::cancelled);
     }
 
     protected static String readBoundedLine(BufferedReader reader) throws IOException {

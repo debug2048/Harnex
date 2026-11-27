@@ -12,7 +12,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import com.harnex.config.AgentConfig;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 
 import jakarta.annotation.PostConstruct;
 

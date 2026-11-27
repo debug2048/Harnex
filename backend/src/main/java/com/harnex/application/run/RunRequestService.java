@@ -10,6 +10,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -20,9 +23,8 @@ import com.harnex.artifact.ArtifactAttachments;
 import com.harnex.artifact.ArtifactException;
 import com.harnex.config.AgentConfig;
 import com.harnex.observability.HarnexMetrics;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 import com.harnex.conversation.*;
-import com.harnex.cron.AutomationResultArchive;
 import com.harnex.execution.*;
 import com.harnex.image.ImageResultContent;
 import com.harnex.image.ImageServiceException;
@@ -49,6 +51,21 @@ public class RunRequestService {
     private final TaskExecutor workers;
     private final List<RunSubmissionInterceptor> interceptors;
     private final Object admission = new Object();
+    private final Map<String, CompletableFuture<RunHandle>> completions = new ConcurrentHashMap<>();
+
+    CompletionStage<RunHandle> completion(RunHandle run) {
+        var pending = completions.get(run.getRunId());
+        if (pending != null) return pending;
+        if (run.isTerminal()) return CompletableFuture.completedFuture(run);
+        throw new IllegalStateException("Run has no shared execution lifecycle: " + run.getRunId());
+    }
+    private void complete(RunLease lease) {
+        try { lease.close(); }
+        finally {
+            var pending = completions.remove(lease.runId());
+            if (pending != null) pending.complete(lease.run());
+        }
+    }
     @Autowired(required = false)
     private RuntimeConfiguration runtimeConfiguration;
 
@@ -97,10 +114,35 @@ public class RunRequestService {
 
     private CreateResult create(RunCreateRequest request, MessageRecord retryUser, RunExecutor.Preparation queuedPreparation,
         String predecessorTurnId, RunOrigin origin) {
+        return create(request, retryUser, queuedPreparation, predecessorTurnId, origin, null, false, null);
+    }
+
+    private static String ingressHash(String fingerprint, RunOrigin origin) {
+        if (origin.kind() != RunOrigin.Kind.GATEWAY) throw new IllegalArgumentException("Gateway origin is required");
+        return IdempotencyReceiptStore.requestHash(Map.of("ingress", origin.toView(), "input", fingerprint));
+    }
+
+    CreateResult replayIngress(String requestId, String fingerprint, RunOrigin origin) {
+        synchronized (admission) {
+            var replay = coordinator.replayCreate(scope.scopeId(), requestId, ingressHash(fingerprint, origin));
+            if (replay.replayed()) { reconcile(replay.replayedRun()); return CreateResult.created(replay.replayedRun(), false); }
+            return "idempotency_conflict".equals(replay.rejectCode()) || "idempotency_resource_gone".equals(replay.rejectCode())
+                ? CreateResult.rejected(replay.rejectCode(), replay.rejectMessage()) : null;
+        }
+    }
+
+    CreateResult createIngress(RunCreateRequest request, RunOrigin origin, String fingerprint,
+        java.util.function.Consumer<RunHandle> beforeDispatch) {
+        return create(request, null, null, null, origin, ingressHash(fingerprint, origin), true, beforeDispatch);
+    }
+
+    private CreateResult create(RunCreateRequest request, MessageRecord retryUser, RunExecutor.Preparation queuedPreparation,
+        String predecessorTurnId, RunOrigin origin, String ingressHash, boolean currentBranch,
+        java.util.function.Consumer<RunHandle> beforeDispatch) {
         metrics.chatRequests.increment();
         try {
             validate(request);
-            String hash = retryUser == null ? requestHash(request) : IdempotencyReceiptStore.requestHash(Map.of("request", requestHash(request), "retryUserMessageId", retryUser.messageId()));
+            String hash = ingressHash != null ? ingressHash : retryUser == null ? requestHash(request) : IdempotencyReceiptStore.requestHash(Map.of("request", requestHash(request), "retryUserMessageId", retryUser.messageId()));
             if (origin.kind() == RunOrigin.Kind.AUTOMATION) hash = IdempotencyReceiptStore.requestHash(Map.of("request", hash, "automation", origin.toView()));
             String requestId = request.getClientRequestId();
             // Exact retries are resolved before mutable configuration, asset availability or history revisions.
@@ -120,29 +162,37 @@ public class RunRequestService {
                 List<String> ids = request.getAttachmentIds() == null ? List.of() : List.copyOf(request.getAttachmentIds());
                 attachments.validate(ids);
                 RunCreateRequest resolved = copy(request, execution);
-                if (execution instanceof AgentSpec && retryUser == null && origin.kind() != RunOrigin.Kind.AUTOMATION) {
+                if (execution instanceof AgentSpec && retryUser == null && origin.kind() == RunOrigin.Kind.CLIENT) {
                     for (RunSubmissionInterceptor interceptor : interceptors) {
                         RunHandle intercepted = interceptor.intercept(resolved, origin);
                         if (intercepted != null) return CreateResult.created(intercepted, request.isStream());
                     }
                 }
                 String conversationId = request.getConversationId() == null ? UUID.randomUUID().toString() : request.getConversationId();
-                if (retryUser == null) validateParent(conversationId, request.getExpectedHistoryRevision(), request.getParentMessageId());
+                Long revision = request.getExpectedHistoryRevision();
+                String parent = request.getParentMessageId();
+                if (currentBranch) {
+                    var current = archive.loadConversation(scope.scopeId(), conversationId).orElse(null);
+                    revision = current == null ? 0L : current.historyRevision();
+                    parent = current == null ? null : current.activeLeafId();
+                }
+                if (retryUser == null) validateParent(conversationId, revision, parent);
                 else {
                     if (request.getExpectedHistoryRevision() == null) throw new ConversationException("history_revision_required", "expectedHistoryRevision is required");
                     var current = archive.loadConversation(scope.scopeId(), conversationId).orElseThrow(() -> new ConversationException("conversation_not_found", "conversation not found"));
                     if (current.historyRevision() != request.getExpectedHistoryRevision()) throw new ConversationException("history_conflict", "conversation history changed");
                 }
                 String turnId = retryUser == null ? id("turn") : retryUser.turnId();
-                var frozen = new RunExecutor.Request(execution, request.effectiveInput(), ids, request.getParentMessageId(),
+                var frozen = new RunExecutor.Request(execution, request.effectiveInput(), ids, parent,
                     request.getChannel() == null || request.getChannel().isBlank() ? "webui" : request.getChannel(), preparation.configurationRef(), retryUser == null ? null : retryUser.messageId(), predecessorTurnId);
                 var submission = new RunRecord.SubmissionRef(scope.scopeId(), turnId, id("accept"), frozen,
-                    request.getExpectedHistoryRevision(), hash);
+                    revision, hash);
                 var begun = coordinator.begin(conversationId, RunCoordinator.RunSpec.submission(origin, execution,
                     submission, execution instanceof AgentSpec agent ? AgentExecutionMapper.options(agent, config) : null).withNotification(request.getNotificationMode()), scope.scopeId(), requestId, hash);
                 if (!begun.started()) return CreateResult.rejected(begun.rejectCode(), begun.rejectMessage());
                 if (begun.replayed()) return CreateResult.created(begun.replayedRun(), request.isStream());
                 RunLease lease = begun.lease();
+                completions.put(lease.runId(), new CompletableFuture<>());
                 boolean handedOff = false;
                 try {
                     var accepted = acceptArchive(lease.run());
@@ -150,6 +200,15 @@ public class RunRequestService {
                         "conversationId", conversationId, "turnId", turnId, "executionSpec", execution)));
                     lease.events().accept(StreamEvent.of("run_started", Map.of("origin", lease.run().getOrigin().toView(),
                         "executionSpec", execution, "conversationId", conversationId, "turnId", turnId)));
+                    if (beforeDispatch != null) {
+                        try { beforeDispatch.accept(lease.run()); }
+                        catch (RuntimeException trackingFailure) {
+                            // A transport must durably track an accepted Run before its first external side effect.
+                            commit(lease, new RunExecutor.Result(List.of(), MessageRecord.Status.FAILED,
+                                "ingress_tracking_failed", trackingFailure.getMessage()));
+                            return CreateResult.created(lease.run(), request.isStream());
+                        }
+                    }
                     workers.execute(ProviderCallScope.captureRunnable(() -> execute(lease, executor, frozen)));
                     handedOff = true;
                     return CreateResult.created(lease.run(), request.isStream());
@@ -161,7 +220,7 @@ public class RunRequestService {
                 } catch (RuntimeException failure) {
                     lease.fail(failure);
                     throw failure;
-                } finally { if (!handedOff) lease.close(); }
+                } finally { if (!handedOff) complete(lease); }
             }
         } catch (ConversationException failure) { return CreateResult.rejected(failure.code(), failure.getMessage()); }
         catch (ArtifactException failure) { return CreateResult.rejected(failure.code(), failure.getMessage()); }
@@ -190,7 +249,7 @@ public class RunRequestService {
                     lease.runId(), lease.run().getControlSignal(), Instant.ofEpochMilli(lease.run().getCreatedAt()).plusSeconds(4 * 3600),
                     // Main answer + up to three distinct summary targets; AUTO may also resume after a media tool.
                     new ExecutionBudget(agent ? Integer.MAX_VALUE : request.execution() instanceof ConversationSpec c && c.action() == ConversationSpec.Action.AUTO ? 5 : 4,
-                        agent ? Integer.MAX_VALUE : 1), lease.events());
+                        agent ? Integer.MAX_VALUE : 1), lease.events(), lease.run().getOrigin());
                 result = executor.execute(request, context);
             }
             commit(lease, result);
@@ -208,13 +267,13 @@ public class RunRequestService {
                 log.error("Could not persist result for {}", lease.runId(), archiveFailure);
                 lease.fail(archiveFailure);
             }
-        } finally { lease.close(); }
+        } finally { complete(lease); }
     }
 
     @Autowired(required = false)
     private ImageResultContent imageResults;
     @Autowired(required = false)
-    private AutomationResultArchive automationResults;
+    private List<RunResultSink> resultSinks = List.of();
     private void commit(RunLease lease, RunExecutor.Result result) {
             MessageRecord.Status status = lease.run().isCancelRequested() ? MessageRecord.Status.CANCELLED : result.status();
             CommitReceipt receipt = archive.commitTurnResult(new ConversationRepository.WriteResult(scope.scopeId(),
@@ -223,7 +282,10 @@ public class RunRequestService {
             lease.events().accept(StreamEvent.of("message_committed", Map.of("receipt", receipt)));
             RunStatus terminal = switch (status) { case COMPLETED -> RunStatus.COMPLETED; case CANCELLED -> RunStatus.CANCELLED;
                 case INCOMPLETE, INTERRUPTED -> RunStatus.INCOMPLETE; default -> RunStatus.FAILED; };
-            if (automationResults != null) automationResults.capture(lease.run(), result.content(), terminal, result.detail());
+            for (RunResultSink sink : resultSinks) {
+                try { sink.capture(lease.run(), result.content(), terminal, result.detail()); }
+                catch (RuntimeException failure) { log.warn("Result projection failed for {}: {}", lease.runId(), failure.toString()); }
+            }
             lease.finishResult(receipt, terminal, result.errorCode(), result.detail());
     }
     public CreateResult retry(String conversationId, String messageId, String requestId, Long expectedHistoryRevision,

@@ -4,9 +4,6 @@ import java.util.List;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.harnex.conversation.ContextEvidence;
-import com.harnex.conversation.HistoryReference;
-import com.harnex.conversation.RequestContextOverlay;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 
@@ -115,7 +112,7 @@ public class ChatMessage {
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
     @Schema(hidden = true)
     @ToString.Exclude
-    private List<ContextEvidence.Fragment> contextEvidence;
+    private List<ContextFragment> contextEvidence;
     @JsonInclude(JsonInclude.Include.NON_DEFAULT)
     @Schema(hidden = true)
     private boolean contextSourcesPartial;

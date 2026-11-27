@@ -1,20 +1,13 @@
 package com.harnex.provider;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.InterruptedIOException;
-import java.net.SocketTimeoutException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.*;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.harnex.observability.HarnexMetrics;
@@ -29,11 +22,18 @@ import lombok.extern.slf4j.Slf4j;
 import okhttp3.Call;
 import okhttp3.Request;
 import okhttp3.RequestBody;
-import okhttp3.Response;
 
 /** OpenAI-compatible streaming provider (OpenAI / DeepSeek / OpenRouter / Ollama / …) — Chat Completions wire. */
 @Slf4j
 public class OpenAiCompatibleProvider extends AbstractHttpProvider {
+    /** Chat-Completions dialect state; transport completion/cancellation belongs to the shared HTTP reader. */
+    private static final class CompletionStreamState {
+        int lastToolCallIndex;
+        boolean messageStarted;
+        boolean toolCallSignalSeen;
+        String finishReason;
+        ProviderTokenUsage lastUsage;
+    }
 
     private static final String REASONING_PROVIDER_PREFIX = "openai-compatible:";
     private static final Set<String> SUPPORTED_IMAGE_MIMES =
@@ -251,16 +251,9 @@ public class OpenAiCompatibleProvider extends AbstractHttpProvider {
         // emit `index` only on the opening frame and omit it on arguments-continuation frames; reusing
         // the last active index keeps continuation chunks in the correct slot instead of collapsing
         // everything onto a fixed 0.
-        int lastToolCallIndex = 0;
-        boolean messageStarted = false;
+        CompletionStreamState state = new CompletionStreamState();
         boolean messageEnded = false;
-        boolean sawDone = false;
-        boolean cleanEof = false;
-        boolean toolCallSignalSeen = false;
         boolean acceptedTextOnlyDone = false;
-        String finishReason = null;
-        ProviderException pendingErr = null;
-        ProviderTokenUsage lastUsage = null;
 
         // TTFT watchdog. {@code readTimeout(10min)} only fires after long IDLE periods on an
         // already-open response; a provider that completes TLS but never sends ANY content chunk
@@ -277,293 +270,210 @@ public class OpenAiCompatibleProvider extends AbstractHttpProvider {
         // smaller than our default TTFT. Treat 0/negative as "use default", so existing callers
         // (and the legacy 2-arg overload) use the default 90s first-content budget.
         long ttftMs = ttftBudgetMs > 0 ? Math.min(ttftBudgetMs, STREAM_TTFT_MS) : STREAM_TTFT_MS;
-        CallCancellation cancellation = new CallCancellation(call::cancel);
-        AtomicBoolean watchdogFired = new AtomicBoolean();
-        ScheduledFuture<?> ttftWatchdog = STREAM_TTFT_EXEC.schedule(() -> {
-            if (firstContentSeen.get()) {
-                return;
-            }
-            log.warn("Provider {} TTFT watchdog firing after {}ms — cancelling stalled stream", name, ttftMs);
-            watchdogFired.set(true);
-            call.cancel();
-        }, ttftMs, TimeUnit.MILLISECONDS);
-        try (Response resp = call.execute()) {
-            if (!resp.isSuccessful() || resp.body() == null) {
-                String code = String.valueOf(resp.code());
-                String msg = resp.body() != null ? readBoundedErrorBody(resp) : resp.message();
-                throw new ProviderException(code, "HTTP " + code + ": " + msg);
-            }
+        SseReadResult stream = readSseStreamResult(call, ttftMs, firstContentSeen, "network", () -> {
             onEvent.accept(StreamEvent.of("message_start", Map.of("provider", name, "model", model)));
-            messageStarted = true;
-
-            try (BufferedReader br =
-                new BufferedReader(new InputStreamReader(resp.body().byteStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = readBoundedLine(br)) != null) {
-                    if (line.isEmpty() || !line.startsWith("data:")) {
-                        continue;
+            state.messageStarted = true;
+        }, payload -> {
+            JsonNode node = M.readTree(payload);
+            diagnostics.frame(node);
+            JsonNode upstreamError = node.path("error");
+            if (upstreamError.isObject()) {
+                throw upstreamError(upstreamError);
+            }
+            // Usage chunk: OpenAI-compat streams send a terminal frame with empty choices and
+            // a populated `usage` object when stream_options.include_usage=true.
+            JsonNode usage = node.path("usage");
+            if (usage.isObject() && !usage.isEmpty()) {
+                // The official stream normally has one terminal usage frame, but several compatible relays
+                // repeat cumulative usage on multiple chunks. Retain the latest authoritative snapshot and
+                // account once at the tail; summing snapshots would double-count billing metrics.
+                state.lastUsage = ProviderUsage.chat(usage);
+            }
+            JsonNode choices = node.path("choices");
+            if (!choices.isArray() || choices.isEmpty()) {
+                return false;
+            }
+            JsonNode choice = choices.get(0);
+            JsonNode finish = choice.get("finish_reason");
+            if (finish != null && !finish.isNull()) {
+                String nextFinishReason = finish.asText("");
+                if (nextFinishReason.isBlank()) {
+                    throw new ProviderException("incomplete", "empty finish_reason from " + name);
+                }
+                if (state.finishReason != null && !state.finishReason.equals(nextFinishReason)) {
+                    throw new ProviderException("incomplete", "conflicting finish_reason values from " + name
+                        + ": " + state.finishReason + " then " + nextFinishReason);
+                }
+                firstContentSeen.set(true);
+                state.finishReason = nextFinishReason;
+            }
+            JsonNode delta = choice.path("delta");
+            // Some Chinese providers (DeepSeek-R1, Qwen-2.5-Reasoning, Moonshot k1) emit
+            // chain-of-thought via `delta.reasoning_content` (DeepSeek-style) or
+            // `delta.thinking` (Qwen/Anthropic-style). Surface both as a `thinking_delta`
+            // event so the UI can render a collapsed "thinking…" panel without polluting
+            // assistant content (and without hitting the MAX_ASSISTANT_CHARS cap).
+            JsonNode rThink = delta.path("reasoning_content");
+            if (rThink.isTextual() && !rThink.asText().isEmpty()) {
+                firstContentSeen.set(true);
+                String t = rThink.asText();
+                appendBounded(assistantReasoning, t, MAX_REASONING_CHARS, "reasoning response");
+                onEvent.accept(StreamEvent.of("thinking_delta", Map.of("text", t)));
+            } else {
+                JsonNode rThink2 = delta.path("thinking");
+                if (rThink2.isTextual() && !rThink2.asText().isEmpty()) {
+                    firstContentSeen.set(true);
+                    String t = rThink2.asText();
+                    appendBounded(assistantReasoning, t, MAX_REASONING_CHARS, "reasoning response");
+                    onEvent.accept(StreamEvent.of("thinking_delta", Map.of("text", t)));
+                }
+            }
+            JsonNode cText = delta.path("content");
+            if (cText.isTextual() && !cText.asText().isEmpty()) {
+                firstContentSeen.set(true);
+                String t = cText.asText();
+                if (assistantText.length() + t.length() > MAX_ASSISTANT_CHARS) {
+                    log.warn("Provider {} exceeded {} chars in one response \u2014 truncating", name,
+                        MAX_ASSISTANT_CHARS);
+                    // "agent_oversize" is non-failover: switching providers won't help, the
+                    // agent itself produced too much text. Keeps the router from looping the
+                    // same oversize generation across every fallback.
+                    throw new ProviderException("agent_oversize",
+                        "response exceeded " + MAX_ASSISTANT_CHARS + " chars");
+                }
+                assistantText.append(t);
+                onEvent.accept(StreamEvent.of("text_delta", Map.of("text", t)));
+            }
+            // OpenAI streams policy/safety refusals separately from normal content. The
+            // public Harnex message model has no refusal field, so surface the text through
+            // the existing content channel while retaining a separate marker that makes the
+            // terminal result non-executable (all partial tool calls are discarded below).
+            JsonNode refusal = delta.path("refusal");
+            if (refusal.isTextual() && !refusal.asText().isEmpty()) {
+                firstContentSeen.set(true);
+                String t = refusal.asText();
+                if (assistantText.length() + t.length() > MAX_ASSISTANT_CHARS) {
+                    throw new ProviderException("agent_oversize",
+                        "response exceeded " + MAX_ASSISTANT_CHARS + " chars");
+                }
+                assistantRefusal.append(t);
+                assistantText.append(t);
+                onEvent.accept(StreamEvent.of("text_delta", Map.of("text", t)));
+            }
+            JsonNode tcArr = delta.path("tool_calls");
+            // Even legacy or malformed tool deltas must disqualify text-only compatibility.
+            state.toolCallSignalSeen |= delta.hasNonNull("function_call")
+                || !tcArr.isMissingNode() && !tcArr.isNull() && !(tcArr.isArray() && tcArr.isEmpty());
+            if (tcArr.isArray()) {
+                for (JsonNode tc : tcArr) {
+                    // Distinguish a genuinely-absent `index` (reuse the active slot) from an
+                    // explicit 0 — `asInt(0)` would conflate the two and misroute continuation
+                    // frames from relays that only send `index` on the opening frame.
+                    int idx = (tc.has("index") && tc.get("index").isNumber())
+                        ? tc.get("index").asInt()
+                        : state.lastToolCallIndex;
+                    // Defensive: an upstream that emits a wild `index` (intentionally or
+                    // through a corrupt stream) would otherwise let `partialTools`
+                    // (TreeMap<Integer,…>) accumulate up to Integer.MAX_VALUE distinct
+                    // entries, allocating ~hundreds of bytes each — a cheap OOM vector
+                    // when a single bad frame can cost gigabytes. Reject implausibly large
+                    // tool_call indexes; no real model emits more than a handful per turn.
+                    if (idx < 0 || idx > 255 || partialTools.size() > 256) {
+                        throw new ProviderException("agent_oversize", "tool_calls index out of range (idx="
+                            + idx + ", slots=" + partialTools.size() + ")");
                     }
-                    String payload = line.substring(5).trim();
-                    if (payload.isEmpty()) continue;
-                    if ("[DONE]".equals(payload)) {
-                        sawDone = true;
-                        break;
+                    firstContentSeen.set(true);
+                    state.lastToolCallIndex = idx;
+                    // Pre-seed the slot id with a deterministic synthetic value so that if
+                    // the upstream provider never emits a tool_call.id (some OAI-compat
+                    // servers omit it for streamed deltas), downstream tool dispatch still
+                    // has a non-empty correlation id to thread back through tool_call_id.
+                    final int idxFinal = idx;
+                    Map<String, Object> slot = partialTools.computeIfAbsent(idx, k -> {
+                        Map<String, Object> seed = new LinkedHashMap<>();
+                        seed.put("id", "call_" + idxFinal + "_" + UUID.randomUUID().toString().substring(0, 8));
+                        seed.put("name", "");
+                        seed.put("arguments", new StringBuilder());
+                        return seed;
+                    });
+                    if (tc.hasNonNull("id") && !tc.get("id").asText().isEmpty()) {
+                        slot.put("id", tc.get("id").asText());
+                    } else if (tc.hasNonNull("call_id") && !tc.get("call_id").asText().isEmpty()) {
+                        // Codex-emulating relays may surface the Responses-API `call_id`
+                        // instead of the Chat Completions `id`.
+                        slot.put("id", tc.get("call_id").asText());
                     }
-                    JsonNode node = M.readTree(payload);
-                    diagnostics.frame(node);
-                    JsonNode upstreamError = node.path("error");
-                    if (upstreamError.isObject()) {
-                        throw upstreamError(upstreamError);
+                    JsonNode fn = tc.path("function");
+                    // Name/arguments normally arrive nested under `function` (compliant Chat
+                    // Completions). Some Codex-emulating relays translate a Responses-API
+                    // function_call item — whose `name`/`arguments` live at the item level —
+                    // back into a tool_calls delta WITHOUT re-nesting under `function`, so the
+                    // fields appear flattened on the tool_call itself. Accept either shape;
+                    // without the flattened fallback the name is never captured and the slot is
+                    // dropped downstream ("no function.name").
+                    JsonNode nameNode = fn.hasNonNull("name") ? fn.get("name")
+                        : (tc.hasNonNull("name") ? tc.get("name") : null);
+                    if (nameNode != null && !nameNode.asText().isEmpty()) {
+                        slot.put("name", nameNode.asText());
                     }
-                    // Usage chunk: OpenAI-compat streams send a terminal frame with empty choices and
-                    // a populated `usage` object when stream_options.include_usage=true.
-                    JsonNode usage = node.path("usage");
-                    if (usage.isObject() && !usage.isEmpty()) {
-                        // The official stream normally has one terminal usage frame, but several compatible relays
-                        // repeat cumulative usage on multiple chunks. Retain the latest authoritative snapshot and
-                        // account once at the tail; summing snapshots would double-count billing metrics.
-                        lastUsage = ProviderUsage.chat(usage);
-                    }
-                    JsonNode choices = node.path("choices");
-                    if (!choices.isArray() || choices.isEmpty()) {
-                        continue;
-                    }
-                    JsonNode choice = choices.get(0);
-                    JsonNode finish = choice.get("finish_reason");
-                    if (finish != null && !finish.isNull()) {
-                        String nextFinishReason = finish.asText("");
-                        if (nextFinishReason.isBlank()) {
-                            throw new ProviderException("incomplete", "empty finish_reason from " + name);
-                        }
-                        if (finishReason != null && !finishReason.equals(nextFinishReason)) {
-                            throw new ProviderException("incomplete", "conflicting finish_reason values from " + name
-                                + ": " + finishReason + " then " + nextFinishReason);
-                        }
-                        firstContentSeen.set(true);
-                        finishReason = nextFinishReason;
-                    }
-                    JsonNode delta = choice.path("delta");
-                    // Some Chinese providers (DeepSeek-R1, Qwen-2.5-Reasoning, Moonshot k1) emit
-                    // chain-of-thought via `delta.reasoning_content` (DeepSeek-style) or
-                    // `delta.thinking` (Qwen/Anthropic-style). Surface both as a `thinking_delta`
-                    // event so the UI can render a collapsed "thinking…" panel without polluting
-                    // assistant content (and without hitting the MAX_ASSISTANT_CHARS cap).
-                    JsonNode rThink = delta.path("reasoning_content");
-                    if (rThink.isTextual() && !rThink.asText().isEmpty()) {
-                        firstContentSeen.set(true);
-                        String t = rThink.asText();
-                        appendBounded(assistantReasoning, t, MAX_REASONING_CHARS, "reasoning response");
-                        onEvent.accept(StreamEvent.of("thinking_delta", Map.of("text", t)));
-                    } else {
-                        JsonNode rThink2 = delta.path("thinking");
-                        if (rThink2.isTextual() && !rThink2.asText().isEmpty()) {
-                            firstContentSeen.set(true);
-                            String t = rThink2.asText();
-                            appendBounded(assistantReasoning, t, MAX_REASONING_CHARS, "reasoning response");
-                            onEvent.accept(StreamEvent.of("thinking_delta", Map.of("text", t)));
-                        }
-                    }
-                    JsonNode cText = delta.path("content");
-                    if (cText.isTextual() && !cText.asText().isEmpty()) {
-                        firstContentSeen.set(true);
-                        String t = cText.asText();
-                        if (assistantText.length() + t.length() > MAX_ASSISTANT_CHARS) {
-                            log.warn("Provider {} exceeded {} chars in one response \u2014 truncating", name,
-                                MAX_ASSISTANT_CHARS);
-                            // "agent_oversize" is non-failover: switching providers won't help, the
-                            // agent itself produced too much text. Keeps the router from looping the
-                            // same oversize generation across every fallback.
+                    JsonNode argsNode = fn.hasNonNull("arguments") ? fn.get("arguments")
+                        : (tc.hasNonNull("arguments") ? tc.get("arguments") : null);
+                    if (argsNode != null) {
+                        StringBuilder argsSb = (StringBuilder)slot.get("arguments");
+                        String chunk = argsNode.asText();
+                        if (argsSb.length() + chunk.length() > MAX_TOOL_ARGS_CHARS) {
+                            // Drop the partial tool_call slots so message_end emits an
+                            // empty toolCalls list instead of a half-built call that the
+                            // agent loop would then try (and fail) to dispatch.
+                            partialTools.clear();
                             throw new ProviderException("agent_oversize",
-                                "response exceeded " + MAX_ASSISTANT_CHARS + " chars");
+                                "tool_call arguments exceeded " + MAX_TOOL_ARGS_CHARS + " chars");
                         }
-                        assistantText.append(t);
-                        onEvent.accept(StreamEvent.of("text_delta", Map.of("text", t)));
-                    }
-                    // OpenAI streams policy/safety refusals separately from normal content. The
-                    // public Harnex message model has no refusal field, so surface the text through
-                    // the existing content channel while retaining a separate marker that makes the
-                    // terminal result non-executable (all partial tool calls are discarded below).
-                    JsonNode refusal = delta.path("refusal");
-                    if (refusal.isTextual() && !refusal.asText().isEmpty()) {
-                        firstContentSeen.set(true);
-                        String t = refusal.asText();
-                        if (assistantText.length() + t.length() > MAX_ASSISTANT_CHARS) {
-                            throw new ProviderException("agent_oversize",
-                                "response exceeded " + MAX_ASSISTANT_CHARS + " chars");
-                        }
-                        assistantRefusal.append(t);
-                        assistantText.append(t);
-                        onEvent.accept(StreamEvent.of("text_delta", Map.of("text", t)));
-                    }
-                    JsonNode tcArr = delta.path("tool_calls");
-                    // Even legacy or malformed tool deltas must disqualify text-only compatibility.
-                    toolCallSignalSeen |= delta.hasNonNull("function_call")
-                        || !tcArr.isMissingNode() && !tcArr.isNull() && !(tcArr.isArray() && tcArr.isEmpty());
-                    if (tcArr.isArray()) {
-                        for (JsonNode tc : tcArr) {
-                            // Distinguish a genuinely-absent `index` (reuse the active slot) from an
-                            // explicit 0 — `asInt(0)` would conflate the two and misroute continuation
-                            // frames from relays that only send `index` on the opening frame.
-                            int idx = (tc.has("index") && tc.get("index").isNumber())
-                                ? tc.get("index").asInt()
-                                : lastToolCallIndex;
-                            // Defensive: an upstream that emits a wild `index` (intentionally or
-                            // through a corrupt stream) would otherwise let `partialTools`
-                            // (TreeMap<Integer,…>) accumulate up to Integer.MAX_VALUE distinct
-                            // entries, allocating ~hundreds of bytes each — a cheap OOM vector
-                            // when a single bad frame can cost gigabytes. Reject implausibly large
-                            // tool_call indexes; no real model emits more than a handful per turn.
-                            if (idx < 0 || idx > 255 || partialTools.size() > 256) {
-                                throw new ProviderException("agent_oversize", "tool_calls index out of range (idx="
-                                    + idx + ", slots=" + partialTools.size() + ")");
-                            }
-                            firstContentSeen.set(true);
-                            lastToolCallIndex = idx;
-                            // Pre-seed the slot id with a deterministic synthetic value so that if
-                            // the upstream provider never emits a tool_call.id (some OAI-compat
-                            // servers omit it for streamed deltas), downstream tool dispatch still
-                            // has a non-empty correlation id to thread back through tool_call_id.
-                            final int idxFinal = idx;
-                            Map<String, Object> slot = partialTools.computeIfAbsent(idx, k -> {
-                                Map<String, Object> seed = new LinkedHashMap<>();
-                                seed.put("id", "call_" + idxFinal + "_" + UUID.randomUUID().toString().substring(0, 8));
-                                seed.put("name", "");
-                                seed.put("arguments", new StringBuilder());
-                                return seed;
-                            });
-                            if (tc.hasNonNull("id") && !tc.get("id").asText().isEmpty()) {
-                                slot.put("id", tc.get("id").asText());
-                            } else if (tc.hasNonNull("call_id") && !tc.get("call_id").asText().isEmpty()) {
-                                // Codex-emulating relays may surface the Responses-API `call_id`
-                                // instead of the Chat Completions `id`.
-                                slot.put("id", tc.get("call_id").asText());
-                            }
-                            JsonNode fn = tc.path("function");
-                            // Name/arguments normally arrive nested under `function` (compliant Chat
-                            // Completions). Some Codex-emulating relays translate a Responses-API
-                            // function_call item — whose `name`/`arguments` live at the item level —
-                            // back into a tool_calls delta WITHOUT re-nesting under `function`, so the
-                            // fields appear flattened on the tool_call itself. Accept either shape;
-                            // without the flattened fallback the name is never captured and the slot is
-                            // dropped downstream ("no function.name").
-                            JsonNode nameNode = fn.hasNonNull("name") ? fn.get("name")
-                                : (tc.hasNonNull("name") ? tc.get("name") : null);
-                            if (nameNode != null && !nameNode.asText().isEmpty()) {
-                                slot.put("name", nameNode.asText());
-                            }
-                            JsonNode argsNode = fn.hasNonNull("arguments") ? fn.get("arguments")
-                                : (tc.hasNonNull("arguments") ? tc.get("arguments") : null);
-                            if (argsNode != null) {
-                                StringBuilder argsSb = (StringBuilder)slot.get("arguments");
-                                String chunk = argsNode.asText();
-                                if (argsSb.length() + chunk.length() > MAX_TOOL_ARGS_CHARS) {
-                                    // Drop the partial tool_call slots so message_end emits an
-                                    // empty toolCalls list instead of a half-built call that the
-                                    // agent loop would then try (and fail) to dispatch.
-                                    partialTools.clear();
-                                    throw new ProviderException("agent_oversize",
-                                        "tool_call arguments exceeded " + MAX_TOOL_ARGS_CHARS + " chars");
-                                }
-                                argsSb.append(chunk);
-                            }
-                        }
+                        argsSb.append(chunk);
                     }
                 }
-                cleanEof = line == null;
             }
-        } catch (SocketTimeoutException ste) {
-            pendingErr = ProviderException.fromCause("timeout", ste);
-        } catch (InterruptedIOException iie) {
-            // OkHttp / Okio can surface a {@code Call.cancel()} as InterruptedIOException
-            // depending on which JDK socket primitive was blocked at the moment of cancel
-            // (Okio's deadline path explicitly throws this). Without the same TTFT-watchdog
-            // discrimination as the generic IOException catch below, a watchdog-driven cancel
-            // would be silently mapped to {@code "cancelled"} (NOT in DEFAULT_FAILOVER_CODES,
-            // by design — user STOP should not burn fallback tokens) and the documented
-            // {@code stream_ttft_timeout} failover would never fire. Check first.
-            if (watchdogFired.get() && !cancellation.cancelled() && !firstContentSeen.get()) {
-                pendingErr = new ProviderException("stream_ttft_timeout",
-                    "no first content from " + name + " within " + ttftMs + "ms");
-            } else {
-                // Genuine cancellation (AgentCtx.cancel() / user STOP). Restore the interrupt
-                // flag so AgentLoop's catch unwinds cleanly; do NOT failover.
-                Thread.currentThread().interrupt();
-                pendingErr = new ProviderException("cancelled", "agent cancelled");
-            }
-        } catch (JsonProcessingException jpe) {
-            // Malformed SSE chunk: do NOT trigger provider failover — just abort this stream.
-            pendingErr = ProviderException.fromCause("parse", jpe);
-        } catch (ProviderException pe) {
-            // HTTP error or oversize — propagate as-is after we close out the message frame.
-            pendingErr = pe;
-        } catch (IOException e) {
-            // Distinguish a TTFT-watchdog cancel from a generic socket timeout so the router
-            // surfaces a clearer "stream_ttft_timeout" rather than a vague "timeout". Code
-            // remains in the failover-eligible set so the next provider DOES get tried.
-            if (cancellation.cancelled()) {
-                pendingErr = new ProviderException("cancelled", "run cancelled");
-            } else if (watchdogFired.get() && !firstContentSeen.get()) {
-                pendingErr = new ProviderException("stream_ttft_timeout",
-                    "no first content from " + name + " within " + ttftMs + "ms");
-            } else if (e instanceof SocketTimeoutException) {
-                // A genuine idle-read timeout — "timeout" is the accurate classification. (Usually
-                // caught by the dedicated SocketTimeoutException branch above; kept here as a guard
-                // for any subclass that slips through the generic IOException path.)
-                pendingErr = ProviderException.fromCause("timeout", e);
-            } else if (isStreamReset(e)) {
-                // HTTP/2 stream reset / peer-initiated abort (RST_STREAM / INTERNAL_ERROR). This is a
-                // transport failure, NOT a read timeout — mislabelling it "timeout" corrupts metrics
-                // and misleads incident triage. "network" is still in DEFAULT_FAILOVER_CODES so the
-                // next provider is tried.
-                pendingErr = ProviderException.fromCause("network", e);
-            } else {
-                // Any other IOException (connection reset, EOF, broken pipe) is a transport failure —
-                // "network" is more accurate than the old blanket "timeout". Preserve the original
-                // message for diagnosis.
-                pendingErr = ProviderException.fromCause("network", e);
-            }
-        } finally {
-            ttftWatchdog.cancel(false);
-            cancellation.close();
-        }
 
-        if (firstContentSeen.get()) call.request().tag(HttpExchangeState.class).outputReceived();
-        ProviderCallScope.exchange(call.request().tag(HttpExchangeState.class));
+            return false;
+        });
+        ProviderException pendingErr = stream.failure();
+        boolean sawDone = stream.ending() == SseEnding.DONE;
+        boolean cleanEof = stream.ending() == SseEnding.EOF;
 
         if (pendingErr == null) {
             // Ordinary conversations may accept text plus an explicit end-of-stream sentinel from
             // compatible relays. Keep the upstream reason missing, and never extend this to tools,
             // explicit errors, reasoning-only output, EOF, or a known exhausted output budget.
-            if (req.isAllowTextOnlyDone() && finishReason == null && sawDone && !cancellation.cancelled()
+            if (req.isAllowTextOnlyDone() && state.finishReason == null && sawDone && !stream.cancellationRequested()
                 && !assistantText.toString().isBlank() && assistantRefusal.isEmpty()
-                && !toolCallSignalSeen && partialTools.isEmpty()) {
-                if (maxOutputTokens != null && lastUsage != null && lastUsage.completion() >= maxOutputTokens) {
-                    pendingErr = ProviderException.generationLimit(maxOutputTokens, lastUsage);
+                && !state.toolCallSignalSeen && partialTools.isEmpty()) {
+                if (maxOutputTokens != null && state.lastUsage != null && state.lastUsage.completion() >= maxOutputTokens) {
+                    pendingErr = ProviderException.generationLimit(maxOutputTokens, state.lastUsage);
                 } else {
                     acceptedTextOnlyDone = true;
                 }
-            } else if (finishReason == null && sawDone && assistantText.toString().isBlank()
+            } else if (state.finishReason == null && sawDone && assistantText.toString().isBlank()
                 && assistantReasoning.toString().isBlank() && partialTools.isEmpty()) {
                 pendingErr = new ProviderException("incomplete",
                     "Provider returned no answer content before [DONE] (no finish_reason); upstream returned an empty response");
             } else {
-                pendingErr = terminalError(finishReason, sawDone, assistantRefusal, partialTools, maxOutputTokens, lastUsage);
+                pendingErr = terminalError(state.finishReason, sawDone, assistantRefusal, partialTools, maxOutputTokens, state.lastUsage);
             }
         }
 
-        if (lastUsage != null) {
-            Map<String, Object> u = new LinkedHashMap<>(lastUsage.eventData());
+        if (state.lastUsage != null) {
+            Map<String, Object> u = new LinkedHashMap<>(state.lastUsage.eventData());
             u.put("model", req.getModel() == null ? defaultModel : req.getModel());
             u.put("provider", name);
             onEvent.accept(StreamEvent.of("usage", u));
-            lastUsage.record(metrics);
+            state.lastUsage.record(metrics);
         }
 
         // Only a successful tool_calls completion may produce executable calls. Validate every
         // slot before exposing any of them; otherwise a clean finish with truncated JSON (or one
         // missing function.name) would be dispatched as if it were complete.
         List<ToolCall> toolCalls = new ArrayList<>();
-        if (pendingErr == null && assistantRefusal.isEmpty() && "tool_calls".equals(finishReason)) {
+        if (pendingErr == null && assistantRefusal.isEmpty() && "tool_calls".equals(state.finishReason)) {
             for (var entry : partialTools.entrySet()) {
                 Map<String, Object> s = entry.getValue();
                 String tname = String.valueOf(s.get("name"));
@@ -600,12 +510,12 @@ public class OpenAiCompatibleProvider extends AbstractHttpProvider {
                 toolCalls.clear();
             }
         }
-        diagnostics.finish(log, call.request().tag(HttpExchangeState.class), finishReason,
-            sawDone, cleanEof, assistantText.length(), partialTools.size(), lastUsage, pendingErr, acceptedTextOnlyDone);
+        diagnostics.finish(log, call.request().tag(HttpExchangeState.class), state.finishReason,
+            sawDone, cleanEof, assistantText.length(), partialTools.size(), state.lastUsage, pendingErr, acceptedTextOnlyDone);
         // Always emit message_end once message_start fired — even on mid-stream failure — so AgentLoop
         // can persist whatever the user already saw and the SSE consumer never hangs waiting for a
         // terminal frame that never comes.
-        if (messageStarted && !messageEnded) {
+        if (state.messageStarted && !messageEnded) {
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("content", assistantText.toString());
             payload.put("toolCalls", toolCalls);
@@ -621,8 +531,8 @@ public class OpenAiCompatibleProvider extends AbstractHttpProvider {
             if (!assistantRefusal.isEmpty()) {
                 payload.put("refusal", assistantRefusal.toString());
             }
-            if (finishReason != null) {
-                payload.put("stopReason", finishReason);
+            if (state.finishReason != null) {
+                payload.put("stopReason", state.finishReason);
             }
             if (acceptedTextOnlyDone) {
                 // Persist the compatibility decision without inventing an upstream stop reason.
@@ -638,7 +548,7 @@ public class OpenAiCompatibleProvider extends AbstractHttpProvider {
         if (log.isDebugEnabled()) {
             long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
             boolean interrupted = pendingErr != null;
-            String stopReason = pendingErr != null ? pendingErr.code : finishReason;
+            String stopReason = pendingErr != null ? pendingErr.code : state.finishReason;
             ProviderStreamLogger.logResponse(log, requestId, name, assistantText.toString(),
                 assistantReasoning.toString(), toolCalls, stopReason, interrupted, durationMs);
         }

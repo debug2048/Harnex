@@ -21,8 +21,8 @@ import com.harnex.tool.ToolCapability;
 import com.harnex.tool.ToolContext;
 import com.harnex.tool.ToolDefinition;
 import com.harnex.tool.ToolResult;
-import com.harnex.tool.builtin.support.FileDiffRenderer;
-import com.harnex.tool.builtin.support.FileDiffRenderer.FileDiff;
+import com.harnex.util.FileDiffRenderer;
+import com.harnex.util.FileDiffRenderer.FileDiff;
 import com.harnex.tool.builtin.support.TextEditCore;
 
 /**

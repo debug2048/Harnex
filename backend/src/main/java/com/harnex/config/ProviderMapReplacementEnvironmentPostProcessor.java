@@ -36,7 +36,7 @@ public final class ProviderMapReplacementEnvironmentPostProcessor
         replaceLowerPrecedenceProviderMaps(environment.getPropertySources());
     }
 
-    static void replaceLowerPrecedenceProviderMaps(MutablePropertySources propertySources) {
+    public static void replaceLowerPrecedenceProviderMaps(MutablePropertySources propertySources) {
         boolean ownerFound = false;
         List<String> lowerSourcesToFilter = new ArrayList<>();
         for (PropertySource<?> propertySource : propertySources) {
@@ -57,7 +57,7 @@ public final class ProviderMapReplacementEnvironmentPostProcessor
     }
 
     /** A reload reapplies collection ownership to a private source list without altering the startup Environment. */
-    static PropertySource<?> unfiltered(PropertySource<?> source) {
+    public static PropertySource<?> unfiltered(PropertySource<?> source) {
         return source instanceof ProviderFilteringPropertySource filtered ? filtered.getSource() : source;
     }
 

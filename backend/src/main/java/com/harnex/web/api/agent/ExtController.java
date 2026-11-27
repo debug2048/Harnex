@@ -8,7 +8,7 @@ import org.springframework.web.bind.annotation.*;
 
 import com.harnex.config.ProjectRuntime;
 import com.harnex.moa.MixtureOfAgentsService;
-import com.harnex.subagent.SubAgentExecutor;
+import com.harnex.application.agent.ExternalAgentCommands;
 import com.harnex.subagent.SubAgentExecutor.DelegateRequest;
 import com.harnex.subagent.SubAgentExecutor.SubAgentResult;
 
@@ -17,18 +17,13 @@ import com.harnex.subagent.SubAgentExecutor.SubAgentResult;
 @RequestMapping("/api")
 public class ExtController {
 
-    private final MixtureOfAgentsService moa;
-    private final SubAgentExecutor sub;
-
-    public ExtController(MixtureOfAgentsService moa, SubAgentExecutor sub) {
-        this.moa = moa;
-        this.sub = sub;
-    }
+    private final ExternalAgentCommands commands;
+    public ExtController(ExternalAgentCommands commands) { this.commands = commands; }
 
     @PostMapping("/moa")
     public ResponseEntity<?> moa(@RequestBody Map<String, String> body) {
         try {
-            return ResponseEntity.ok(moa.invoke(body.getOrDefault("prompt", "")));
+            return ResponseEntity.ok(commands.moa(body.getOrDefault("prompt", "")));
         } catch (MixtureOfAgentsService.MoaBusyException busy) {
             // Structured back-pressure: 503 + Retry-After hint instead of a generic 500. The
             // service refuses overlapping batches by design (see MixtureOfAgentsService.invoke
@@ -44,19 +39,7 @@ public class ExtController {
 
     @PostMapping("/delegate")
     public SubAgentResult delegate(@RequestBody DelegateRequest req) {
-        // Strip any caller-supplied parentThreadId / parentBudget so an external client cannot
-        // (a) inflate the perThreadInFlight map under attacker-chosen keys for a slow leak,
-        // (b) attach to or starve a server-side budget that wasn't theirs to consume. Internal
-        // callers (DelegateTool.execute) populate these fields from the live ToolContext;
-        // the public API has no such context. JsonIgnore on parentBudget already blocks JSON
-        // ingress for it, but defence in depth is cheap.
-        req.setParentThreadId(null);
-        req.setParentBudget(null);
-        // Public callers also do not own a trusted recursion depth. Accepting a negative depth
-        // lets a request start a child at e.g. -99 and then recurse through many delegate turns
-        // before maxDepth ever trips. Direct API calls are always root delegations.
-        req.setDepth(0);
-        return sub.delegate(req);
+        return commands.delegate(req);
     }
 
 }

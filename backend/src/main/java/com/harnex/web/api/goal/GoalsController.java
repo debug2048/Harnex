@@ -16,9 +16,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.harnex.config.ProjectRuntime;
-import com.harnex.goal.GoalResourceService;
-import com.harnex.goal.GoalResourceService.GoalRequestException;
-import com.harnex.goal.GoalRunOrchestrator;
+import com.harnex.application.goal.GoalResourceService;
+import com.harnex.application.goal.GoalResourceService.GoalRequestException;
+import com.harnex.application.goal.GoalRunOrchestrator;
 import com.harnex.contract.goal.GoalApiRequests;
 import com.harnex.contract.goal.GoalView;
 import com.harnex.contract.run.RunView;

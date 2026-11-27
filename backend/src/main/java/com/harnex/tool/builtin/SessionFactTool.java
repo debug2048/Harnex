@@ -11,7 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.harnex.config.ProjectRuntime;
 import com.harnex.conversation.ConversationFactStore;
 import com.harnex.conversation.HistoryContextService;
-import com.harnex.conversation.HistoryReference;
+import com.harnex.model.HistoryReference;
 import com.harnex.run.RunRegistry;
 import com.harnex.tool.*;
 

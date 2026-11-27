@@ -1,5 +1,8 @@
 package com.harnex.conversation;
 
+import com.harnex.model.ContextFragment;
+import com.harnex.model.HistoryReference;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,11 +23,11 @@ final class ConversationProjectionCache {
 
     ConversationProjectionCache(Path directory) { this.directory = directory; }
 
-    record StableBlock(ChatMessage message, ConversationContextPlanner.Block trace, List<ContextEvidence.Fragment> fragments) {}
+    record StableBlock(ChatMessage message, ConversationContextPlanner.Block trace, List<ContextFragment> fragments) {}
     record Prefix(int version, String scope, String conversation, String key, String anchorLeaf, long anchorRevision,
         String rawStart, long rawStartRevision, List<StableBlock> blocks, String summaryId) {}
     record Tail(int version, String scope, String conversation, String key, String owner, long ownerRevision,
-        String ownerHash, String text, List<HistoryReference> sources, List<ContextEvidence.Fragment> fragments) {}
+        String ownerHash, String text, List<HistoryReference> sources, List<ContextFragment> fragments) {}
 
     Prefix prefix(String scope, String conversation, String key) {
         Prefix value = read(path("prefix", scope, conversation, key), Prefix.class);
@@ -43,7 +46,7 @@ final class ConversationProjectionCache {
     void save(Prefix prefix) { write(path("prefix", prefix.scope(), prefix.conversation(), prefix.key()), prefix); }
 
     void save(String scope, String conversation, String key, MessageRecord owner, String text,
-        List<HistoryReference> sources, List<ContextEvidence.Fragment> fragments) {
+        List<HistoryReference> sources, List<ContextFragment> fragments) {
         if (owner == null || owner.isMutable() || owner.role() != MessageRecord.Role.USER) return;
         write(path("tail", scope, conversation, key + ":" + owner.messageId()), new Tail(VERSION, scope, conversation,
             key, owner.messageId(), owner.revision(), hash(owner), Objects.toString(text, ""), List.copyOf(sources), List.copyOf(fragments)));

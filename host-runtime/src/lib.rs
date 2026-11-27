@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub mod personal;
 pub mod session_auth;
 pub mod owned_process;
+pub mod lifecycle;
 pub mod logs;
 pub mod preview;
 pub mod interaction;

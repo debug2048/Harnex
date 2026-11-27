@@ -1,4 +1,6 @@
 package com.harnex.subagent;
+import com.harnex.snapshot.SnapshotCaptureContext;
+import com.harnex.snapshot.SnapshotModels;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -22,7 +24,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.harnex.config.AgentConfig;
 import com.harnex.observability.HarnexMetrics;
 import com.harnex.config.ProjectRuntime;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 import com.harnex.core.AgentCtx;
 import com.harnex.core.AgentExecutionContext;
 import com.harnex.core.AgentExecutionOptions;
@@ -716,7 +718,7 @@ public class SubAgentExecutor {
         @JsonIgnore
         private String rootThreadId;
         @JsonIgnore
-        private SnapshotService.SnapshotCaptureContext parentSnapshotContext;
+        private SnapshotCaptureContext parentSnapshotContext;
         /** Internal-only constraints and reply route inherited from the parent. */
         @JsonIgnore
         private AgentExecutionOptions options;

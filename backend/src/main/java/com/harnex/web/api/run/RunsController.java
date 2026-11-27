@@ -17,6 +17,7 @@ import com.harnex.run.RunEventBus.ReplayUnavailableException;
 import com.harnex.run.RunEventBus.ReplayResetException;
 import com.harnex.run.RunHandle;
 import com.harnex.application.run.RunRequestService;
+import com.harnex.application.run.RunCommands;
 import com.harnex.application.run.RunRequestService.CreateResult;
 import com.harnex.run.RunControls;
 import com.harnex.contract.goal.GoalApiRequests;
@@ -45,14 +46,14 @@ public class RunsController {
     private final RunRequestService requests;
     private final RunCoordinator runs;
     private final RunSseAdapter streams;
-    private final List<RunControls> controls;
+    private final RunCommands commands;
 
     public RunsController(RunRequestService requests, RunCoordinator runs, RunSseAdapter streams,
-        List<RunControls> controls) {
+        RunCommands commands) {
         this.requests = requests;
         this.runs = runs;
         this.streams = streams;
-        this.controls = List.copyOf(controls);
+        this.commands = commands;
     }
 
     @PostMapping(produces = {MediaType.APPLICATION_JSON_VALUE, MediaType.TEXT_EVENT_STREAM_VALUE})
@@ -133,19 +134,12 @@ public class RunsController {
     @PostMapping("/{runId}/cancel")
     public ResponseEntity<?> cancel(@PathVariable String runId,
         @RequestBody(required = false) GoalApiRequests.Control request) {
-        if (!Ids.isSafeCallId(runId)) {
-            return ResponseEntity.badRequest().body(err("bad_request", "invalid runId"));
+        try {
+            var result = commands.cancel(runId, RunControlMapper.command(request));
+            return result.direct() != null ? ResponseEntity.ok(result.direct()) : control(result::controlled);
+        } catch (RunControls.ControlFailure failure) {
+            return ResponseEntity.badRequest().body(err(failure.code(), failure.getMessage()));
         }
-        RunHandle run = runs.get(runId);
-        if (run == null) {
-            return ResponseEntity.status(404).body(err("run_not_found", "no such run (unknown or expired)"));
-        }
-        if (run.getGoalId() != null && request != null) {
-            if (controls.isEmpty()) return ResponseEntity.status(409).body(err("workspace_required", "This execution requires its project Runtime"));
-            return control(() -> controls.get(0).cancel(runId, request));
-        }
-        boolean ok = runs.cancel(runId);
-        return ResponseEntity.ok(Map.of("cancelled", ok, "status", run.getStatus().name()));
     }
 
     private ResponseEntity<?> control(
@@ -155,6 +149,7 @@ public class RunsController {
             if (result.accepted()) return ResponseEntity.ok(RunView.from(result.view(), ClientIdentity.actor()));
             int status = switch (result.rejectCode() == null ? "" : result.rejectCode()) {
                 case "run_not_found" -> 404;
+                case "workspace_required" -> 409;
                 case "runtime_draining", "executor_saturated" -> 503;
                 case "revision_conflict", "idempotency_conflict", "invalid_run_state", "criteria_changed", "run_busy",
                     "thread_busy", "not_goal_run" -> 409;

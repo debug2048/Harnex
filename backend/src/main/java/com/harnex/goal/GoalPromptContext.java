@@ -2,7 +2,7 @@ package com.harnex.goal;
 
 import java.util.List;
 
-import com.harnex.conversation.RequestContextOverlay;
+import com.harnex.model.RequestContextOverlay;
 import com.harnex.model.ChatMessage;
 
 /** Extracts the current structured Goal contract from explicit continuation reminders in model history. */

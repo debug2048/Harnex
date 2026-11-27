@@ -6,11 +6,17 @@ import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import com.harnex.model.StreamEvent;
 import com.harnex.run.RunControlSignal;
+import com.harnex.run.RunOrigin;
 
 /** Public execution context. Agent state, snapshots and tools remain within the Agent adapter. */
 public record RunExecutionContext(String scopeId, String conversationId, String turnId, String runId,
-    RunControlSignal control, Instant deadline, ExecutionBudget budget, Consumer<StreamEvent> events) {
+    RunControlSignal control, Instant deadline, ExecutionBudget budget, Consumer<StreamEvent> events, RunOrigin origin) {
+    public RunExecutionContext(String scopeId, String conversationId, String turnId, String runId,
+        RunControlSignal control, Instant deadline, ExecutionBudget budget, Consumer<StreamEvent> events) {
+        this(scopeId, conversationId, turnId, runId, control, deadline, budget, events, RunOrigin.client(null));
+    }
     public RunExecutionContext {
+        Objects.requireNonNull(origin);
         Objects.requireNonNull(scopeId);
         Objects.requireNonNull(conversationId);
         Objects.requireNonNull(turnId);

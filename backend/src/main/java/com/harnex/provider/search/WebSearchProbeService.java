@@ -12,7 +12,7 @@ import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.harnex.config.AgentConfig;
-import com.harnex.config.ConfigControlService;
+import com.harnex.settings.ConfigControlService;
 import com.harnex.net.OutboundProxyResolver;
 
 /** A single search using draft settings. Available in both runtimes; never registers tools or changes live health. */

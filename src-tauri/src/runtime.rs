@@ -11,15 +11,12 @@ use crate::host::{
 use crate::state::{PersonalProcess, PersonalState, RuntimeChild, RuntimeProcess, ServerProcess};
 use serde_json::json;
 use serde_json::Value;
-use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::process::Child;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -48,101 +45,34 @@ pub(crate) fn resolve_port() -> u16 {
     })
 }
 
-/// Runtime readiness is stronger than "something accepted a TCP connection". The workspace
-/// identity response prevents a stale/unrelated JVM on the fixed port from being accepted.
-fn runtime_http_ready(
-    host: &str,
-    port: u16,
-    expected_workspace_id: &str,
-    expected_instance_id: &str,
-) -> bool {
-    let address = match format!("{host}:{port}")
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut addresses| addresses.next())
-    {
-        Some(address) => address,
-        None => return false,
-    };
-    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(800)) {
-        Ok(stream) => stream,
-        Err(_) => return false,
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let request = format!(
-        "GET /api/v1/workspace HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-    let mut response = Vec::new();
-    if (&mut stream)
-        .take(64 * 1024)
-        .read_to_end(&mut response)
-        .is_err()
-    {
-        return false;
-    }
-    let payload = String::from_utf8_lossy(&response);
-    let status_ok = payload.starts_with("HTTP/1.1 200") || payload.starts_with("HTTP/1.0 200");
-    status_ok
-        && payload.contains(&format!("\"workspaceId\":\"{expected_workspace_id}\""))
-        && payload.contains(&format!("\"instanceId\":\"{expected_instance_id}\""))
-}
-
-fn runtime_process_exited(app: &AppHandle) -> bool {
-    let Some(state) = app.try_state::<ServerProcess>() else {
-        return true;
-    };
-    let mut guard = state.0.lock().unwrap();
-    let Some(runtime) = guard.as_mut() else {
-        return true;
-    };
-    match runtime.child.try_wait() {
-        Ok(Some(status)) => {
-            shell_log(
-                &shell_log_dir(),
-                &format!("[wait] runtime exited before readiness: {status}"),
-            );
-            true
-        }
-        Ok(None) => false,
-        Err(error) => {
-            shell_log(
-                &shell_log_dir(),
-                &format!("[wait] cannot inspect runtime process: {error}"),
-            );
-            false
-        }
-    }
-}
-
 pub(crate) fn wait_until_runtime_ready(
     app: &AppHandle,
     host: &str,
     port: u16,
     expected_workspace_id: &str,
     expected_instance_id: &str,
+    expected_root: &Path,
     timeout: Duration,
 ) -> Result<(), String> {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if runtime_process_exited(app) {
-            return Err(runtime_startup_failure(
-                &shell_log_dir(),
-                "Runtime exited before readiness",
-            ));
-        }
-        if runtime_http_ready(host, port, expected_workspace_id, expected_instance_id) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(400));
+    use harnex_host_runtime::lifecycle::{self, RuntimeIdentity, StartupDecision, StartupGuard};
+    let client = lifecycle::probe_client()?;
+    let expected = RuntimeIdentity { scope_id: expected_workspace_id.into(), instance_id: expected_instance_id.into(),
+        runtime_domain_id: runtime_domain_id(), runtime_profile: "PROJECT".into(), project_root: Some(expected_root.into()) };
+    let endpoint = format!("http://{host}:{port}");
+    let result = lifecycle::wait_for_runtime_ready(timeout, || {
+        let closing = app.state::<crate::state::HostClosing>().0.load(std::sync::atomic::Ordering::Acquire);
+        let state = app.state::<ServerProcess>();
+        let mut guard = state.0.lock().unwrap();
+        let Some(runtime) = guard.as_mut() else { return Ok(StartupGuard { current: false, exited: true }); };
+        Ok(StartupGuard { current: !closing && runtime.instance_id == expected_instance_id,
+            exited: runtime.child.try_wait().map_err(|e| e.to_string())?.is_some() })
+    }, |remaining| lifecycle::probe_runtime_ready(&client, &endpoint, &expected, remaining))?;
+    match result {
+        StartupDecision::Ready => Ok(()),
+        StartupDecision::Cancelled => Err("Runtime startup was superseded".into()),
+        StartupDecision::Exited => Err(runtime_startup_failure(&shell_log_dir(), "Runtime exited before readiness")),
+        _ => Err(runtime_startup_failure(&shell_log_dir(), "Runtime readiness timed out")),
     }
-    Err(runtime_startup_failure(
-        &shell_log_dir(),
-        "Runtime readiness timed out",
-    ))
 }
 
 fn runtime_startup_failure(log_dir: &Path, fallback: &str) -> String {
@@ -434,7 +364,7 @@ pub(crate) fn spawn_runtime(
         ),
     );
 
-    match cmd.spawn() {
+    match harnex_host_runtime::owned_process::spawn(&mut cmd) {
         Ok(child) => {
             shell_log(&log, &format!("[spawn] OK pid={}", child.id()));
             Some(RuntimeProcess {
@@ -451,31 +381,17 @@ pub(crate) fn spawn_runtime(
     }
 }
 
-pub(crate) fn kill_child(managed: &mut RuntimeChild) {
+pub(crate) fn kill_child(managed: &mut RuntimeChild) -> Result<(), String> {
     let child = match managed {
         RuntimeChild::Local(child) => child,
         RuntimeChild::Ssh(tunnel) => {
             tunnel.stop();
-            return;
+            return Ok(());
         }
     };
     let started = Instant::now();
     let pid = child.id();
-    #[cfg(windows)]
-    {
-        // Tree-kill: Spring Boot may have spawned sandbox subprocesses.
-        let pid = pid.to_string();
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .output();
-    }
-    #[cfg(unix)]
-    {
-        terminate_unix_process_group(child, Duration::from_secs(5));
-    }
-    #[cfg(windows)]
-    let _ = child.kill();
-    let _ = child.wait();
+    harnex_host_runtime::lifecycle::stop_owned_child(child, &harnex_host_runtime::lifecycle::StopPolicy::default())?;
     shell_log(
         &shell_log_dir(),
         &format!(
@@ -483,27 +399,7 @@ pub(crate) fn kill_child(managed: &mut RuntimeChild) {
             started.elapsed().as_millis()
         ),
     );
-}
-
-#[cfg(unix)]
-fn terminate_unix_process_group(child: &mut Child, grace: Duration) {
-    let pgid = child.id() as i32;
-    // Negative PID targets the process group created at spawn. Ignore ESRCH races: an already
-    // exited Runtime is the desired state.
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break,
-        }
-    }
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
+    Ok(())
 }
 
 #[tauri::command]

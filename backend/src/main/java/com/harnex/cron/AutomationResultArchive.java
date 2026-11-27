@@ -15,14 +15,14 @@ import lombok.extern.slf4j.Slf4j;
 
 /** Capture file facts before the automation releases its execution reservation. Later foreground writes stay separate. */
 @Component @Slf4j
-public final class AutomationResultArchive {
+public final class AutomationResultArchive implements RunResultSink {
     private final Path root;
     private final UsageLedger usage;
     private final ObjectProvider<WorkspaceReadService> workspace;
     public AutomationResultArchive(AgentConfig config, UsageLedger usage, ObjectProvider<WorkspaceReadService> workspace) {
         this.root = Path.of(config.getDataDir(), "automation/execution-results"); this.usage = usage; this.workspace = workspace;
     }
-    public void capture(RunHandle run, List<ContentPart> content, RunStatus status, String detail) {
+    @Override public void capture(RunHandle run, List<ContentPart> content, RunStatus status, String detail) {
         if (run.getOrigin().kind() != RunOrigin.Kind.AUTOMATION) return;
         try {
             List<AutomationExecutionService.Change> changes = new ArrayList<>();

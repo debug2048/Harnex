@@ -199,7 +199,11 @@ fn open_personal_runtime() -> Result<harnex_host_runtime::personal::PersonalRunt
         PersonalLaunch {
             user_data_dir: user,
             owner_kind: "cli".into(),
-            jar_sha256: bundle.manifest.files.get(&bundle.manifest.entrypoint).cloned(),
+            jar_sha256: bundle
+                .manifest
+                .files
+                .get(&bundle.manifest.entrypoint)
+                .cloned(),
             java: bundle.java,
             jar: bundle.jar,
         },
@@ -1452,7 +1456,10 @@ fn render_event(event: &Value, verbose: bool) -> Result<(), String> {
         "message_end" => println!(),
         "tool_use_start" => {
             let name = data["name"].as_str().unwrap_or("tool");
-            match data["purpose"].as_str().filter(|purpose| !purpose.is_empty()) {
+            match data["purpose"]
+                .as_str()
+                .filter(|purpose| !purpose.is_empty())
+            {
                 Some(purpose) => eprintln!("  ⏵ {name} · {purpose}"),
                 None => eprintln!("  ⏵ {name}"),
             }
@@ -1648,6 +1655,7 @@ impl OwnedRuntime {
             &owned.endpoint,
             &manifest.scope_id,
             &manifest.instance_id,
+            &manifest.runtime_domain_id,
             runtime_log_dir.as_deref(),
             &canonical_root,
             &owned.paths.user_data_dir,
@@ -1666,7 +1674,13 @@ impl OwnedRuntime {
         if self.terminated {
             return;
         }
-        self.terminated = true;
+        // Withdraw discovery while the exact owner lease still excludes a replacement.
+        if read_json::<OwnerLease>(&self.paths.owner_file)
+            .ok()
+            .is_some_and(|owner| owner.owner_instance_id == self.owner_instance_id)
+        {
+            let _ = fs::remove_file(&self.paths.manifest_file);
+        }
         let _ = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(12))
@@ -1680,19 +1694,14 @@ impl OwnedRuntime {
                     .header("X-Harnex-Supervisor-Token", &self.supervisor_token)
                     .send()
             });
-        if self.child.try_wait().ok().flatten().is_none() {
-            if kill_owned_runtime(self.child.id()).is_err() {
-                let _ = self.child.kill();
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
-            }
-            if self.child.try_wait().ok().flatten().is_none() {
-                let _ = force_kill_owned_runtime(self.child.id());
-            }
-            let _ = self.child.wait();
+        if let Err(error) = harnex_host_runtime::lifecycle::stop_owned_child(
+            &mut self.child,
+            &harnex_host_runtime::lifecycle::StopPolicy::default(),
+        ) {
+            eprintln!("{error}");
+            return;
         }
+        self.terminated = true;
         self.cleanup();
     }
 
@@ -1703,39 +1712,9 @@ impl OwnedRuntime {
             .map(|owner| owner.owner_instance_id.as_str())
             == Some(&self.owner_instance_id);
         if owns_domain {
-            let _ = fs::remove_file(&self.paths.owner_file);
             let _ = fs::remove_file(&self.paths.manifest_file);
+            let _ = fs::remove_file(&self.paths.owner_file);
         }
-    }
-}
-
-fn kill_owned_runtime(pid: u32) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let result = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        kill_pid(pid)
-    }
-}
-
-fn force_kill_owned_runtime(pid: u32) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        kill_pid(pid)
     }
 }
 
@@ -1750,43 +1729,42 @@ fn wait_ready(
     endpoint: &str,
     workspace_id: &str,
     instance_id: &str,
+    domain_id: &str,
     log_dir: Option<&Path>,
     workspace_root: &Path,
     user_data_dir: &Path,
 ) -> Result<(), String> {
-    let client = Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(1))
-        .build()
-        .map_err(display)?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().map_err(display)? {
-            return Err(runtime_exit_before_ready_message(
-                status.to_string(),
-                log_dir,
-                workspace_root,
-                user_data_dir,
-            ));
-        }
-        if let Ok(response) = client.get(format!("{endpoint}/api/v1/protocol")).send() {
-            let identity_matches = response
-                .headers()
-                .get("X-Harnex-Scope-Id")
-                .and_then(|value| value.to_str().ok())
-                == Some(workspace_id)
-                && response
-                    .headers()
-                    .get("X-Harnex-Instance-Id")
-                    .and_then(|value| value.to_str().ok())
-                    == Some(instance_id);
-            if identity_matches
-                && (response.status().is_success() || response.status().as_u16() == 401)
-            {
-                return Ok(());
-            }
-        }
-        thread::sleep(Duration::from_millis(400));
+    use harnex_host_runtime::lifecycle::{self, RuntimeIdentity, StartupDecision, StartupGuard};
+    let client = lifecycle::probe_client()?;
+    let expected = RuntimeIdentity {
+        scope_id: workspace_id.into(),
+        instance_id: instance_id.into(),
+        runtime_domain_id: domain_id.into(),
+        runtime_profile: "PROJECT".into(),
+        project_root: Some(workspace_root.into()),
+    };
+    let mut exit_status = None;
+    let outcome = lifecycle::wait_for_runtime_ready(
+        Duration::from_secs(120),
+        || {
+            exit_status = child.try_wait().map_err(display)?;
+            Ok(StartupGuard {
+                current: true,
+                exited: exit_status.is_some(),
+            })
+        },
+        |remaining| lifecycle::probe_runtime_ready(&client, endpoint, &expected, remaining),
+    )?;
+    if outcome == StartupDecision::Ready {
+        return Ok(());
+    }
+    if let Some(status) = exit_status {
+        return Err(runtime_exit_before_ready_message(
+            status.to_string(),
+            log_dir,
+            workspace_root,
+            user_data_dir,
+        ));
     }
     Err("Runtime readiness timed out".to_string())
 }

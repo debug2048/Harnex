@@ -22,6 +22,7 @@ import { remoteCommand, openRemoteBridge, remoteInteraction } from "./remote-run
 import { PersonalRuntime } from './personal-runtime.mjs';
 import { appendBoundedLog, createBoundedLogStream } from './bounded-log.mjs';
 import { createRuntimePortPool, probeRuntimeReady } from './runtime-startup.mjs';
+import { runtimeChildExited, signalRuntimeTree, stopOwnedRuntime, waitForRuntimeReady } from './runtime-lifecycle.mjs';
 import { DEFAULT_WEB_PORT, resolveWebPort } from './ports.mjs';
 import { filesystemRoots } from './filesystem-roots.mjs';
 import { serveWorkspaceControl } from './workspace-control.mjs';
@@ -78,6 +79,7 @@ let personalControlToken = null;
 let transition = null;
 let workspaceControl = null;
 let shuttingDown = false;
+let shutdownTask = null;
 const CONTROL_TOKEN = randomBytes(32).toString("base64url");
 const OWNER_INSTANCE_ID = randomUUID();
 const lifecycleClients = new Set();
@@ -121,13 +123,12 @@ const personal = new PersonalRuntime({
     return child;
   },
   stop: async (child, session) => {
-    if (session) await requestRuntime(new URL(session.endpoint).port, `/api/v1/admin/drain?timeoutMs=${DRAIN_TIMEOUT_MS}`,
-      'POST', DRAIN_TIMEOUT_MS + 1000, { 'X-Harnex-Supervisor-Token': personalControlToken || '', ...session.identityHeaders });
-    treeKill(child.pid, IS_WIN);
-    if (!await waitForPidExit(child.pid, CLOSE_TIMEOUT_MS)) {
-      treeKill(child.pid, true);
-      await waitForPidExit(child.pid, FORCE_KILL_TIMEOUT_MS);
-    }
+    await stopOwnedRuntime(child, { graceMs: CLOSE_TIMEOUT_MS, forceMs: FORCE_KILL_TIMEOUT_MS,
+      drain: async () => {
+        if (session) await requestRuntime(new URL(session.endpoint).port, `/api/v1/admin/drain?timeoutMs=${DRAIN_TIMEOUT_MS}`,
+          'POST', DRAIN_TIMEOUT_MS + 1000, { 'X-Harnex-Supervisor-Token': personalControlToken || '', ...session.identityHeaders });
+      },
+    });
   },
 });
 
@@ -356,15 +357,7 @@ function findJava() {
 }
 
 function treeKill(pid, force) {
-  if (!pid) return;
-  if (IS_WIN) {
-    const args = ["/PID", String(pid), "/T"];
-    if (force) args.push("/F");
-    try { spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true }); } catch {}
-  } else {
-    try { process.kill(-pid, force ? "SIGKILL" : "SIGTERM"); }
-    catch { try { process.kill(pid, force ? "SIGKILL" : "SIGTERM"); } catch {} }
-  }
+  try { signalRuntimeTree(pid, force); } catch {}
 }
 
 function portFree(port) {
@@ -424,15 +417,11 @@ function requestRuntimeJson(port, path, timeout = 1500, method = "GET") {
 }
 
 async function waitReady(port, child, expected) {
-  const deadline = Date.now() + HEALTH_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (shuttingDown || !child.pid || child.exitCode !== null || child.signalCode !== null || runtimeChild !== child) return false;
-    if (await probeRuntimeReady(port, expected)) {
-      return child.exitCode === null && child.signalCode === null && runtimeChild === child;
-    }
-    await new Promise((done) => setTimeout(done, 400));
-  }
-  return false;
+  return await waitForRuntimeReady({ timeoutMs: HEALTH_TIMEOUT_MS,
+    current: () => !shuttingDown && runtimeChild === child,
+    exited: () => runtimeChildExited(child),
+    probe: timeoutMs => probeRuntimeReady(port, expected, { timeoutMs }),
+  }) === 'ready';
 }
 
 async function waitForPidExit(pid, timeoutMs) {
@@ -586,22 +575,15 @@ async function openRuntime(workspace) {
       logStream.end();
       if (runtimeLog === logStream) runtimeLog = null;
       if (runtimeChild === child) {
-        runtimeChild = null;
-        runtimeControlToken = null;
         unpublishDomainManifestSync(DOMAIN);
+        // Keep the captured child until close confirms its whole process group has exited.
         if (state.lifecycle === "READY") emitLifecycle("FAILED", { reason: "runtime_exited", code, signal });
       }
     });
     if (!(await waitReady(runtimePort, child, { scopeId: workspace.id, instanceId,
       runtimeProfile: 'PROJECT', runtimeDomainId: DOMAIN.id, projectRoot: workspace.root }))) {
       const exitedEarly = child.exitCode !== null || child.signalCode !== null || runtimeChild !== child;
-      if (!exitedEarly) {
-        treeKill(child.pid, true);
-        const exited = await waitForPidExit(child.pid, FORCE_KILL_TIMEOUT_MS);
-        if (!exited) {
-          throw new Error(`workspace runtime did not become ready and process tree ${child.pid} did not exit`);
-        }
-      }
+      await stopOwnedRuntime(child, { forceFirst: true, graceMs: FORCE_KILL_TIMEOUT_MS, forceMs: FORCE_KILL_TIMEOUT_MS });
       if (runtimeChild === child) runtimeChild = null;
       if (!runtimeChild) runtimeControlToken = null;
       throw new Error(exitedEarly
@@ -681,32 +663,21 @@ async function closeRuntime(reason = "switch", stopRemote = false, detachOnly = 
     emitLifecycle("CLOSED", { reason, durationMs: 0 });
     return;
   }
-  emitLifecycle("DRAINING", { reason });
-  const drainStartedAt = Date.now();
-  let drainStatus = 0;
-  if (port) {
-    drainStatus = await requestRuntime(port, `/api/v1/admin/drain?timeoutMs=${DRAIN_TIMEOUT_MS}`, "POST",
-      DRAIN_TIMEOUT_MS + 1000, { "X-Harnex-Supervisor-Token": runtimeControlToken || "" });
-  }
-  const drainDurationMs = Date.now() - drainStartedAt;
-  emitLifecycle("CLOSING", { reason, drainDurationMs, drainStatus });
   const pid = child.pid;
-  const terminationStartedAt = Date.now();
-  // taskkill without /F has no useful graceful-shutdown semantics for a hidden JVM on
-  // Windows. DRAIN above is the grace barrier, so terminate the tree immediately there.
-  // POSIX still gets SIGTERM first, then a bounded SIGKILL fallback.
-  let forced = IS_WIN;
-  treeKill(pid, forced);
-  let exited = await waitForPidExit(pid, CLOSE_TIMEOUT_MS);
-  if (!exited) {
-    forced = true;
-    treeKill(pid, true);
-    exited = await waitForPidExit(pid, FORCE_KILL_TIMEOUT_MS);
-  }
-  if (!exited) {
-    emitLifecycle("FAILED", { reason: "close_failed", pid, drainDurationMs });
-    throw new Error(`workspace runtime process tree ${pid} did not exit`);
-  }
+  let drainDurationMs = 0, drainStatus = 0, terminationStartedAt = Date.now();
+  const { forced } = await stopOwnedRuntime(child, { graceMs: CLOSE_TIMEOUT_MS, forceMs: FORCE_KILL_TIMEOUT_MS,
+    drain: async () => {
+      const drainStartedAt = Date.now();
+      if (port) drainStatus = await requestRuntime(port, `/api/v1/admin/drain?timeoutMs=${DRAIN_TIMEOUT_MS}`, "POST",
+        DRAIN_TIMEOUT_MS + 1000, { "X-Harnex-Supervisor-Token": runtimeControlToken || "" });
+      drainDurationMs = Date.now() - drainStartedAt;
+    },
+    phase: phase => {
+      if (phase === 'CLOSED') return; // Publish the final state after clearing the owned connection below.
+      if (phase === 'CLOSING') terminationStartedAt = Date.now();
+      emitLifecycle(phase, { reason: phase === 'FAILED' ? 'close_failed' : reason, pid, drainDurationMs, drainStatus });
+    },
+  });
   const terminationDurationMs = Date.now() - terminationStartedAt;
   runtimeChild = null;
   runtimeControlToken = null;
@@ -1377,15 +1348,23 @@ function cleanupStoppedOwner(owner) {
   }
 }
 
-async function shutdown(reason) {
+function shutdown(reason) {
+  if (shutdownTask) return shutdownTask;
+  shutdownTask = shutdownInner(reason).finally(() => { shutdownTask = null; });
+  return shutdownTask;
+}
+
+async function shutdownInner(reason) {
   shuttingDown = true;
   workspaceControl?.close();
   workspaceControl = null;
   try { await transition?.promise; } catch {}
   unpublishDomainManifestSync(DOMAIN);
-  try { await closeRuntime(reason); } catch {}
-  try { await personal.close(); } catch (error) { err(error.message); }
-  releaseDomainOwnerSync(DOMAIN, OWNER_INSTANCE_ID);
+  let closed = true;
+  try { await closeRuntime(reason); } catch (error) { closed = false; err(error.message); }
+  try { await personal.close(); } catch (error) { closed = false; err(error.message); }
+  if (closed) releaseDomainOwnerSync(DOMAIN, OWNER_INSTANCE_ID);
+  return closed;
 }
 
 export async function cmdSupervisor(args = []) {
@@ -1450,7 +1429,10 @@ export async function cmdSupervisor(args = []) {
     });
   }
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.on(signal, async () => { await shutdown(signal); server.close(); process.exit(0); });
+    process.on(signal, async () => {
+      if (await shutdown(signal)) { server.close(); process.exit(0); }
+      else err('Runtime close was not confirmed; host ownership retained. Retry stopping this host.');
+    });
   }
 }
 

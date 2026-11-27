@@ -19,7 +19,7 @@ import org.springframework.stereotype.Component;
 
 import com.harnex.config.AgentConfig;
 import com.harnex.observability.HarnexMetrics;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 import com.harnex.model.ChatMessage;
 import com.harnex.model.MessageAttachment;
 import com.harnex.model.StreamEvent;

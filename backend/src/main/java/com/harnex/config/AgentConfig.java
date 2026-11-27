@@ -5,6 +5,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -12,8 +13,6 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
-import com.harnex.conversation.ContinuationSummary;
-import com.harnex.image.ImageServiceConfig;
 
 import jakarta.annotation.PostConstruct;
 
@@ -32,14 +31,15 @@ public class AgentConfig {
     @JsonIgnore
     @ToString.Exclude
     @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)
-    private transient volatile RuntimeConfiguration runtimeView;
+    private transient volatile Supplier<AgentConfig> runtimeView;
     @JsonIgnore
     @ToString.Exclude
     @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)
     private final transient ConcurrentMap<Object, Object> derivedSettings = new ConcurrentHashMap<>();
 
-    void attachRuntimeView(RuntimeConfiguration runtime) { runtimeView = runtime; }
-    private AgentConfig settingsView() { return runtimeView == null ? this : runtimeView.configuration(); }
+    /** The control plane supplies a task-scoped view without becoming a dependency of configuration values. */
+    public void attachRuntimeView(Supplier<AgentConfig> runtime) { runtimeView = runtime; }
+    private AgentConfig settingsView() { return runtimeView == null ? this : runtimeView.get(); }
 
     /** Derived matchers, presets and executors belong to the same snapshot as the settings that created them. */
     @SuppressWarnings("unchecked")
@@ -53,7 +53,7 @@ public class AgentConfig {
         if (runtimeView != null) closeResource(derivedSettings.remove(owner));
     }
 
-    void closeDerivedSettings() {
+    public void closeDerivedSettings() {
         derivedSettings.values().forEach(AgentConfig::closeResource);
         derivedSettings.clear();
     }
@@ -215,7 +215,7 @@ public class AgentConfig {
     /**
      * Host-injected, process-local MCP bridge (for example the owning VS Code Extension Host).
      * Kept separate from the user-owned {@link Mcp#servers} list so a command-line bridge never
-     * replaces or reorders configured user MCP servers. It is not persisted by ConfigControlService.
+     * replaces or reorders configured user MCP servers. It is not persisted by the settings control plane.
      */
     private McpServer runtimeMcpBridge;
     private Verify verify = new Verify();
@@ -1236,6 +1236,8 @@ public class AgentConfig {
      */
     @Data
     public static class Summarizer {
+        /** Minimum space for a complete continuation summary. */
+        public static final int MIN_MAX_CHARS = 256;
         /**
          * Default ON. When false, SummarizationMiddleware still runs but only with a deterministic priority digest (no
          * LLM call). Set false only on cost-sensitive deployments; deterministic mode is an emergency continuity guard,
@@ -1308,7 +1310,7 @@ public class AgentConfig {
          * {@code POST /api/workspace/reload} if that endpoint ever rebinds config (today it only reloads AGENTS.md, but
          * the validation is cheap and idempotent).
          */
-        void validate(Logger log) {
+        public void validate(Logger log) {
             if (keepTail < 0) {
                 log.warn("harnex.summarizer.keep-tail={} is negative; clamping to 0", keepTail);
                 keepTail = 0;
@@ -1321,10 +1323,10 @@ public class AgentConfig {
                 log.warn("harnex.summarizer.keep-head={} is less than 1; clamping to 1 (system prompt must be preserved)", keepHead);
                 keepHead = 1;
             }
-            if (summaryMaxChars < ContinuationSummary.MIN_MAX_CHARS) {
+            if (summaryMaxChars < MIN_MAX_CHARS) {
                 log.warn("harnex.summarizer.summary-max-chars={} is too small; clamping to {}", summaryMaxChars,
-                    ContinuationSummary.MIN_MAX_CHARS);
-                summaryMaxChars = ContinuationSummary.MIN_MAX_CHARS;
+                    MIN_MAX_CHARS);
+                summaryMaxChars = MIN_MAX_CHARS;
             }
             if (maxOutputTokens <= 0) {
                 log.warn("harnex.summarizer.max-output-tokens={} must be > 0; clamping to default 16384",

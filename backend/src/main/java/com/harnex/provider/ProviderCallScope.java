@@ -8,7 +8,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import com.harnex.config.RuntimeConfiguration;
+import com.harnex.settings.RuntimeConfiguration;
 import com.harnex.model.StreamEvent;
 import com.harnex.net.HttpExchangeState;
 

@@ -1,5 +1,8 @@
 package com.harnex.conversation;
 
+import com.harnex.model.ContextFragment;
+import com.harnex.model.HistoryReference;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,7 +54,7 @@ public final class ConversationHistoryCoverage {
         public static Coverage empty() { return new Coverage(null, false); }
     }
     public record Projection(String text, List<HistoryReference> sources, boolean partial, long coveredMessages,
-        List<ContextEvidence.Fragment> fragments) {
+        List<ContextFragment> fragments) {
         public Projection(String text, List<HistoryReference> sources, boolean partial, long coveredMessages) {
             this(text, sources, partial, coveredMessages, List.of());
         }
@@ -164,11 +167,11 @@ public final class ConversationHistoryCoverage {
             + "This is a partial projection; consult session_search/session_read for unquoted details."
             + (gap ? " Coverage gap: some history has not been checkpointed; do not assume it is absent." : "") + "\n";
         StringBuilder out = new StringBuilder(header);
-        List<ContextEvidence.Fragment> fragments = new ArrayList<>();
+        List<ContextFragment> fragments = new ArrayList<>();
         int remaining = selected.size();
         List<Stage> accepted = new ArrayList<>();
         Map<String, String> rendered = new LinkedHashMap<>();
-        Map<String, List<ContextEvidence.Fragment>> shown = new LinkedHashMap<>();
+        Map<String, List<ContextFragment>> shown = new LinkedHashMap<>();
         for (Stage stage : selected.values()) {
             int left = maxTokens - tokens.text(out.toString(), model) - 16;
             int charLeft = maxChars - out.length() - 16;
@@ -178,7 +181,7 @@ public final class ConversationHistoryCoverage {
                 + "; newest=" + stage.sources().get(0).messageId() + "; oldest="
                 + stage.sources().get(stage.sources().size() - 1).messageId() + "]\n";
             StringBuilder quote = new StringBuilder();
-            List<ContextEvidence.Fragment> stageFragments = new ArrayList<>();
+            List<ContextFragment> stageFragments = new ArrayList<>();
             for (var snippet : snippets(stage)) {
                 var fragment = snippet.fragment(scopeId, conversationId);
                 if (visible != null && visible.covers(fragment)) continue;
@@ -201,7 +204,7 @@ public final class ConversationHistoryCoverage {
             fragments.addAll(shown.get(stage.id()));
         }
         if (tokens.text(out.toString(), model) > maxTokens || out.length() > maxChars) return Projection.empty();
-        return new Projection(out.toString(), fragments.stream().map(ContextEvidence.Fragment::source).distinct().toList(),
+        return new Projection(out.toString(), fragments.stream().map(ContextFragment::source).distinct().toList(),
             true, head == null ? 0 : head.messageCount(), List.copyOf(fragments));
     }
 

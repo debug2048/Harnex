@@ -1,5 +1,8 @@
 package com.harnex.conversation;
 
+import com.harnex.model.ContextFragment;
+import com.harnex.model.HistoryReference;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,7 +59,7 @@ public final class ConversationFactStore {
     }
     private record Document(int version, String scopeId, String conversationId, List<Fact> facts) {}
     public record Projection(String text, List<HistoryReference> sources, boolean partial, int omitted,
-        List<ContextEvidence.Fragment> fragments) {
+        List<ContextFragment> fragments) {
         public Projection(String text, List<HistoryReference> sources, boolean partial, int omitted) {
             this(text, sources, partial, omitted, List.of());
         }
@@ -182,7 +185,7 @@ public final class ConversationFactStore {
         String end = "\n</registered_conversation_facts>";
         List<String> entries = new ArrayList<>();
         List<HistoryReference> sources = new ArrayList<>();
-        List<ContextEvidence.Fragment> fragments = new ArrayList<>();
+        List<ContextFragment> fragments = new ArrayList<>();
         Map<List<String>, Set<String>> values = new LinkedHashMap<>();
         for (Fact fact : facts) values.computeIfAbsent(List.of(fact.key(), fact.qualifier()), ignored -> new HashSet<>()).add(fact.quote());
         boolean hasRelations = values.values().stream().anyMatch(quotes -> quotes.size() > 1)
@@ -191,7 +194,7 @@ public final class ConversationFactStore {
         for (int i = facts.size() - 1; i >= 0; i--) {
             Fact fact = facts.get(i);
             HistoryReference source = new HistoryReference(conversationId, fact.messageId(), null, fact.revision());
-            var fragment = new ContextEvidence.Fragment(scopeId, source, fact.quote(), false);
+            var fragment = new ContextFragment(scopeId, source, fact.quote(), false);
             boolean alreadyVisible = visible != null && visible.covers(fragment);
             boolean unresolved = values.get(List.of(fact.key(), fact.qualifier())).size() > 1;
             if (alreadyVisible && !unresolved && fact.supersedes() == null) continue;

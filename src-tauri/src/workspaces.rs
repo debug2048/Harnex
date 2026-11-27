@@ -41,6 +41,22 @@ fn active_workspace_id(app: &AppHandle) -> Option<String> {
         .map(|root| runtime_workspace_id(&root))
 }
 
+/// WorkspaceTransition serializes callers; process I/O and failure recovery must run without
+/// holding the slot mutex. In particular, an if-let scrutinee would retain its guard in Rust 2021.
+fn close_runtime_slot<T>(
+    slot: &std::sync::Mutex<Option<T>>,
+    close: impl FnOnce(&mut T) -> Result<(), String>,
+) -> Result<(), String> {
+    let current = slot.lock().unwrap().take();
+    if let Some(mut runtime) = current {
+        if let Err(error) = close(&mut runtime) {
+            *slot.lock().unwrap() = Some(runtime);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn release_runtime(app: &AppHandle, stop_remote: bool) -> Result<(), String> {
     let remote_id = app
         .state::<CurrentRemote>()
@@ -98,7 +114,11 @@ fn release_runtime(app: &AppHandle, stop_remote: bool) -> Result<(), String> {
         } else {
             drain_runtime(resolve_port(), &runtime.supervisor_token);
         }
-        kill_child(&mut runtime.child);
+        if let Err(error) = kill_child(&mut runtime.child) {
+            *state.0.lock().unwrap() = Some(runtime);
+            set_lifecycle(app, "FAILED");
+            return Err(error);
+        }
     }
     *app.state::<CurrentRemote>().0.lock().unwrap() = None;
     Ok(())
@@ -179,7 +199,8 @@ fn launch_remote_workspace_inner(
                         == item["remoteService"]["domainId"].as_str().unwrap_or("")
             });
     if same && (!restart || upgrade) || attaching_current {
-        if let Some(mut old) = app.state::<ServerProcess>().0.lock().unwrap().take() {
+        let state = app.state::<ServerProcess>();
+        close_runtime_slot(&state.0, |old| {
             if attaching_current
                 && old
                     .remote
@@ -190,8 +211,8 @@ fn launch_remote_workspace_inner(
                     record_remote_retained(old_id, true)?;
                 }
             }
-            kill_child(&mut old.child);
-        }
+            kill_child(&mut old.child)
+        })?;
     } else {
         set_lifecycle(app, "DRAINING");
         release_runtime(app, same && restart)?;
@@ -842,6 +863,7 @@ fn launch_workspace_locked(
             port,
             &expected_workspace_id,
             &expected_instance_id,
+            &expected_root,
             HEALTH_TIMEOUT,
         );
         shell_log(
@@ -1000,8 +1022,12 @@ pub(crate) fn shutdown_workspaces(handle: &AppHandle) {
     unpublish_domain_manifest();
     if let Err(error) = release_runtime(handle, false) {
         shell_log(&shell_log_dir(), &error);
-        if let Some(mut runtime) = handle.state::<ServerProcess>().0.lock().unwrap().take() {
-            kill_child(&mut runtime.child); // transport only; remote state remains explicitly unconfirmed
+        let state = handle.state::<ServerProcess>();
+        // Transport only; remote state remains explicitly unconfirmed.
+        if let Err(error) = close_runtime_slot(&state.0, |runtime| kill_child(&mut runtime.child)) {
+            shell_log(&shell_log_dir(), &error);
+            set_lifecycle(handle, "FAILED");
+            return; // Keep the lease until this owned child is confirmed gone.
         }
         set_lifecycle(handle, "FAILED");
     } else {
@@ -1012,6 +1038,24 @@ pub(crate) fn shutdown_workspaces(handle: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_close_unlocks_and_preserves_the_process_for_retry() {
+        let slot = std::sync::Mutex::new(Some(41));
+        let result = super::close_runtime_slot(&slot, |runtime| {
+            assert!(slot.try_lock().is_ok(), "close must not hold the process slot lock");
+            *runtime += 1;
+            Err("termination unconfirmed".into())
+        });
+        assert_eq!(result.unwrap_err(), "termination unconfirmed");
+        assert_eq!(*slot.lock().unwrap(), Some(42));
+        super::close_runtime_slot(&slot, |runtime| {
+            assert!(slot.try_lock().is_ok());
+            assert_eq!(*runtime, 42);
+            Ok(())
+        }).unwrap();
+        assert_eq!(*slot.lock().unwrap(), None);
+    }
+
     #[test]
     fn pending_remote_survives_booting_again_before_reconnection() {
         let remote =

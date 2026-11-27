@@ -1,5 +1,7 @@
 package com.harnex.core;
 
+import com.harnex.model.ContextFragment;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -16,7 +18,7 @@ import com.harnex.model.ConversationThread;
 import com.harnex.model.HumanTurnContext;
 import com.harnex.conversation.ContextEvidence;
 import com.harnex.conversation.ContextTokens;
-import com.harnex.conversation.RequestContextOverlay;
+import com.harnex.model.RequestContextOverlay;
 
 /** Builds bounded, request-only continuity context from durable human turns. */
 public final class ConversationContinuity {
@@ -119,8 +121,8 @@ public final class ConversationContinuity {
         blocks.put("recall", ctx.getRequestHistoryRecall() == null ? "" : ctx.getRequestHistoryRecall().text());
         Map<String, String> hashes = new LinkedHashMap<>();
         StringBuilder delta = new StringBuilder();
-        List<ContextEvidence.Fragment> evidence = new ArrayList<>();
-        List<ContextEvidence.Fragment> recallEvidence = new ArrayList<>();
+        List<ContextFragment> evidence = new ArrayList<>();
+        List<ContextFragment> recallEvidence = new ArrayList<>();
         for (var entry : blocks.entrySet()) {
             String hash = RequestContextOverlay.hash(entry.getValue());
             if (hash.equals(previous.getOrDefault(entry.getKey(), ""))) continue;

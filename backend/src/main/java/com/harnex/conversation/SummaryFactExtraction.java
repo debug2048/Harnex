@@ -1,5 +1,7 @@
 package com.harnex.conversation;
 
+import com.harnex.model.HistoryReference;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;

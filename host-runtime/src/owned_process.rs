@@ -18,6 +18,81 @@ impl Deref for OwnedChild {
     }
 }
 
+impl OwnedChild {
+    /// Confirm the owned process tree is gone, even if the root JVM exited first.
+    pub fn tree_exited(&mut self) -> io::Result<bool> {
+        let root_exited = self.child.try_wait()?.is_some();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::{
+                JobObjectBasicAccountingInformation, QueryInformationJobObject,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            };
+            let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+                unsafe { std::mem::zeroed() };
+            if unsafe {
+                QueryInformationJobObject(
+                    self._job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    &mut accounting as *mut _ as *mut _,
+                    std::mem::size_of_val(&accounting) as u32,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(root_exited && accounting.ActiveProcesses == 0)
+        }
+        #[cfg(unix)]
+        {
+            if !root_exited || unsafe { libc::kill(-(self.child.id() as i32), 0) } == 0 {
+                return Ok(false);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                Ok(true)
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    /// Windows uses the exact Job handle, avoiding a PID lookup after a root process crash.
+    pub fn terminate_tree(&mut self, force: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            let _ = force; // DRAIN supplies the graceful phase on Windows.
+            if unsafe { TerminateJobObject(self._job.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+            if unsafe { libc::kill(-(self.child.id() as i32), signal) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+            if self.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if unsafe { libc::kill(self.child.id() as i32, signal) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+}
+
 impl DerefMut for OwnedChild {
     fn deref_mut(&mut self) -> &mut Child {
         &mut self.child
@@ -25,7 +100,7 @@ impl DerefMut for OwnedChild {
 }
 
 /// Spawn an owned background process. Existing/attached runtimes must never be
-/// enrolled here. Unix callers retain their existing process-group lifecycle.
+/// enrolled here. Unix children always get a dedicated process group.
 pub fn spawn(command: &mut Command) -> io::Result<OwnedChild> {
     #[cfg(windows)]
     {
@@ -33,6 +108,8 @@ pub fn spawn(command: &mut Command) -> io::Result<OwnedChild> {
     }
     #[cfg(not(windows))]
     {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
         command.spawn().map(|child| OwnedChild { child })
     }
 }
@@ -250,6 +327,35 @@ mod tests {
             "unrelated process was terminated"
         );
         drop(unrelated);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stop_barrier_reaps_descendants_after_the_root_has_exited() {
+        let directory =
+            std::env::temp_dir().join(format!("harnex-owned-crash-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut unrelated = Cleanup(fixture("unrelated", &directory).spawn().unwrap());
+        let mut owned = spawn(&mut fixture("tree", &directory)).unwrap();
+        let leaf = process_handle(&directory, "leaf");
+        owned.kill().unwrap(); // Terminate only the root, leaving its Job-owned descendant alive.
+        owned.wait().unwrap();
+        assert!(
+            !owned.tree_exited().unwrap(),
+            "a root exit must not release a live tree's lease"
+        );
+        let policy = crate::lifecycle::StopPolicy::default();
+        crate::lifecycle::stop_owned_child(&mut owned, &policy).unwrap();
+        crate::lifecycle::stop_owned_child(&mut owned, &policy).unwrap();
+        assert!(owned.tree_exited().unwrap());
+        assert_eq!(
+            unsafe { WaitForSingleObject(leaf.as_raw_handle(), 1000) },
+            0
+        );
+        assert!(unrelated.0.try_wait().unwrap().is_none());
+        drop(owned);
+        drop(unrelated);
+        assert_eq!(directory.parent(), Some(std::env::temp_dir().as_path()));
         fs::remove_dir_all(directory).unwrap();
     }
 }

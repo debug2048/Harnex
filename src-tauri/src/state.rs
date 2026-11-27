@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::Mutex;
 
 /// Holds the spawned Runtime child and its per-instance internal lifecycle credential.
@@ -14,7 +13,7 @@ pub(crate) struct RuntimeProcess {
 }
 
 pub(crate) enum RuntimeChild {
-    Local(Child),
+    Local(harnex_host_runtime::owned_process::OwnedChild),
     Ssh(harnex_host_runtime::Tunnel),
 }
 
