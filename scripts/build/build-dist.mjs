@@ -125,7 +125,7 @@ try {
     if (!existsSync(desktop) || !readdirSync(desktop).length) fail('new desktop installer was not included in the offline kit')
     if (process.platform === 'linux') {
       const names = readdirSync(desktop)
-      for (const extension of ['.deb', '.rpm', '.AppImage']) {
+      for (const extension of ['.deb', '.rpm', '.AppImage', '.AppImage.zsync']) {
         if (!names.some(name => name.endsWith(extension))) fail(`Linux desktop artifact missing: ${extension}`)
       }
     }

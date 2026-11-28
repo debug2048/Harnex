@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to publish with the 11-file download layout
+        description: Existing release tag to publish installers, offline kits and AppImage update files
         required: true
         default: v1.0.0
         type: string

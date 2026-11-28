@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { preparePublicRelease, publicReleaseNotes } from '../../scripts/build/public-release.mjs';
+import { preparePublicRelease, publicReleaseFiles, publicReleaseNotes } from '../../scripts/build/public-release.mjs';
 import { TARGETS } from '../../scripts/build/release-assets.mjs';
 
 const repository = process.env.GITHUB_REPOSITORY;
@@ -101,7 +101,7 @@ for (const target of TARGETS) {
 }
 const publication = preparePublicRelease(combined, version, commit, publishDirectory);
 const verification = { targets: publication.targets, assets: publication.assets - 1, version, commit };
-const publicInventory = new Set(publication.downloads.flatMap(item => [item.desktop.name, item.offline.name]));
+const publicInventory = new Set(publicReleaseFiles(publication.downloads).map(file => file.name));
 assert.equal(verification.targets, 5);
 writeFileSync(join(work, 'verification.json'), JSON.stringify({ status: 'verified-before-upload', ...verification, selected,
   buildRuns: builds.map(build => build.run.html_url) }, null, 2) + '\n');

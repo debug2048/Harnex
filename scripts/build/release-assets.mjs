@@ -5,6 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tarExecutable } from '../../bin/lib/archive-tools.mjs';
+import { appImageDownloadUrl, appImageName, verifyAppImageZsync } from './appimage.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const TARGETS = ['win32-x64', 'darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'];
@@ -47,7 +48,14 @@ function stage(target, version, commit, requestedOutput) {
   for (const extension of formats) {
     const matches = desktop.filter(name => name.endsWith(extension));
     if (matches.length !== 1) throw new Error(`Expected exactly one ${extension} installer for ${target}`);
-    add(join(offline, 'desktop', matches[0]), 'desktop', `Harnex_${version}_${target}${extension}`);
+    const source = join(offline, 'desktop', matches[0]);
+    if (extension === '.AppImage') {
+      const name = appImageName(version, target);
+      if (matches[0] !== name) throw new Error(`Unexpected AppImage name: ${matches[0]}`);
+      verifyAppImageZsync(source, appImageDownloadUrl(version, target));
+      add(source, 'desktop', name);
+      add(`${source}.zsync`, 'appimage-update', `${name}.zsync`);
+    } else add(source, 'desktop', `Harnex_${version}_${target}${extension}`);
   }
   const vsix = readdirSync(join(offline, 'vscode')).filter(name => name.endsWith('.vsix'));
   if (vsix.length !== 2) throw new Error('Expected both UI and Runtime VSIX packages');
@@ -97,6 +105,13 @@ export function verifyRelease(directory, version, commit) {
     if (installers.length !== formats.length || formats.some(extension => installers.filter(file => file.name.endsWith(extension)).length !== 1)) {
       throw new Error(`Missing desktop formats for ${target}`);
     }
+    const updates = manifest.files.filter(file => file.kind === 'appimage-update');
+    if (target.startsWith('linux-')) {
+      const name = appImageName(version, target);
+      if (!installers.some(file => file.name === name) || updates.length !== 1 || updates[0].name !== `${name}.zsync`) {
+        throw new Error(`Missing or mismatched AppImage update assets for ${target}`);
+      }
+    } else if (updates.length) throw new Error(`Unexpected AppImage update assets for ${target}`);
     if (target === 'linux-x64') {
       for (const kind of ['npm', 'backend', 'webui']) {
         if (manifest.files.filter(file => file.kind === kind).length !== 1) throw new Error(`Missing shared ${kind} asset`);
@@ -108,6 +123,9 @@ export function verifyRelease(directory, version, commit) {
       const bytes = readFileSync(join(directory, file.name));
       if (bytes.length !== file.bytes || sha(bytes) !== file.sha256) throw new Error(`Asset checksum mismatch: ${file.name}`);
       checksums.push(`${file.sha256}  ${file.name}`);
+    }
+    if (target.startsWith('linux-')) {
+      verifyAppImageZsync(join(directory, appImageName(version, target)), appImageDownloadUrl(version, target));
     }
     names.add(manifestName);
     checksums.push(`${sha(readFileSync(join(directory, manifestName)))}  ${manifestName}`);

@@ -15,8 +15,14 @@ export function publicDownloads(manifests) {
     const desktop=manifest.files.filter(f=>f.kind==='desktop'&&f.name.endsWith(PUBLIC_DESKTOP_FORMATS[target.split('-')[0]]));
     const offline=manifest.files.filter(f=>f.kind==='offline');
     if(desktop.length!==1||offline.length!==1)throw Error(`Missing primary installer or offline kit: ${target}`);
-    return {target,signing:manifest.signing,desktop:desktop[0],offline:offline[0]};
+    const updates=manifest.files.filter(f=>f.kind==='appimage-update');
+    if(target.startsWith('linux-')&&(updates.length!==1||updates[0].name!==desktop[0].name+'.zsync'))throw Error(`Missing AppImage update file: ${target}`);
+    return {target,signing:manifest.signing,desktop:desktop[0],offline:offline[0],updates};
   });
+}
+
+export function publicReleaseFiles(downloads) {
+  return downloads.flatMap(item=>[item.desktop,item.offline,...item.updates]);
 }
 
 export function preparePublicRelease(directory, version, commit, output) {
@@ -26,12 +32,12 @@ export function preparePublicRelease(directory, version, commit, output) {
   if(!inside||(!inside.startsWith('..')&&!/^[A-Za-z]:/.test(inside)))throw Error('Public output must be outside the full build inventory');
   const verified=verifyRelease(directory,version,commit);
   const downloads=publicDownloads(TARGETS.map(target=>JSON.parse(readFileSync(join(directory,`manifest-${target}.json`)))));
-  const files=downloads.flatMap(item=>[item.desktop,item.offline]);
-  if(new Set(files.map(f=>f.name)).size!==10)throw Error('Public download names must be unique');
+  const files=publicReleaseFiles(downloads);
+  if(new Set(files.map(f=>f.name)).size!==12)throw Error('Expected 12 unique public download files');
   mkdirSync(output,{recursive:true});
   for(const file of files)copyFileSync(join(directory,file.name),join(output,file.name));
   writeFileSync(join(output,'SHA256SUMS'),files.map(f=>`${f.sha256}  ${f.name}`).sort().join('\n')+'\n');
-  return {targets:verified.targets,assets:11,version,commit,downloads};
+  return {targets:verified.targets,assets:files.length+1,version,commit,downloads};
 }
 
 export function publicReleaseNotes(version, repository, downloads) {
@@ -40,6 +46,7 @@ export function publicReleaseNotes(version, repository, downloads) {
     'darwin-x64':['macOS','Intel'],'linux-x64':['Linux','x64'],'linux-arm64':['Linux','ARM64']};
   const link=file=>`[${file.name}](https://github.com/${repository}/releases/download/v${version}/${file.name})（${(file.bytes/1024/1024).toFixed(1)} MiB）`;
   const rows=downloads.map(item=>`| ${labels[item.target][0]} | ${labels[item.target][1]} | ${link(item.desktop)} | ${link(item.offline)} |`).join('\n');
+  const updates=downloads.flatMap(item=>item.updates);
   const windows=downloads.find(d=>d.target==='win32-x64');
   const mac=downloads.filter(d=>d.target.startsWith('darwin-'));
   const signing=[];
@@ -56,6 +63,8 @@ export function publicReleaseNotes(version, repository, downloads) {
 ${rows}
 
 Linux 单独提供 AppImage；DEB 和 RPM 安装包位于对应离线包的 \`desktop/\` 目录。GitHub 自动生成的 **Source code (zip / tar.gz)** 是源码，需要自行构建。
+
+Linux AppImage 可使用 AppImageUpdate 更新。配套更新文件：${updates.map(link).join('、')}。这些文件供更新工具使用，首次下载只需选择对应架构的 AppImage。
 
 ## 离线归档内容
 
@@ -97,10 +106,10 @@ macOS / Linux：
 
 - Windows 10 1903+/11 x64，需要 WebView2；安装目录避免 emoji 等补充平面字符。
 - macOS 13+，按 Apple Silicon 或 Intel 选择对应包。
-- Linux 需要兼容 glibc、WebKitGTK 4.1 等系统组件，构建基线为 Ubuntu 22.04。
+- Linux 需要 glibc 2.35 或更新版本及兼容的 WebKitGTK 4.1 等系统组件，构建基线为 Ubuntu 22.04。
 - ${signing.join(' ') || '签名与系统信任状态以下载文件的系统验证结果为准。'}
 
-本页 \`SHA256SUMS\` 覆盖上表的 10 个下载文件。Windows 使用 \`Get-FileHash -Algorithm SHA256 文件名\`，Linux 使用 \`sha256sum 文件名\`，macOS 使用 \`shasum -a 256 文件名\`，与清单中对应的一行比较。离线包内的同名清单用于校验解压后的文件；完整下载或解压后可使用 \`sha256sum -c SHA256SUMS\`（macOS 为 \`shasum -a 256 -c SHA256SUMS\`）。
+本页 \`SHA256SUMS\` 覆盖上表的 10 个下载文件及两个 AppImage 更新文件。Windows 使用 \`Get-FileHash -Algorithm SHA256 文件名\`，Linux 使用 \`sha256sum 文件名\`，macOS 使用 \`shasum -a 256 文件名\`，与清单中对应的一行比较。离线包内的同名清单用于校验解压后的文件；完整下载或解压后可使用 \`sha256sum -c SHA256SUMS\`（macOS 为 \`shasum -a 256 -c SHA256SUMS\`）。
 `;
 }
 

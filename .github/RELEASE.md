@@ -42,7 +42,8 @@ GITHUB_SHA="<tagged source commit>" node scripts/build/release-assets.mjs --veri
 Prepare the public download set with `node scripts/build/public-release.mjs
 --from dist/release-all --output dist/release-public --notes dist/release-notes.md`.
 Upload only `dist/release-public/*`: five primary installers (EXE, two DMGs and
-two AppImages), five complete offline kits and one `SHA256SUMS`. Linux DEB/RPM,
+two AppImages), five complete offline kits, two AppImage `.zsync` files and one
+`SHA256SUMS`. Linux DEB/RPM,
 VSIX packages and the portable Runtime remain inside the offline kits. Full
 platform manifests and developer packages stay in build artifacts. The build
 workflow never changes repository visibility or publishes a partial platform set.
@@ -52,7 +53,7 @@ the same version tag and one or more comma-separated native build run IDs. Every
 selected platform job and its required checks must have passed; the selected
 runs must cover all five targets when a published Release has no build manifests.
 A retry can reuse successful platforms from earlier runs. It verifies the full
-build inventories before selecting the 11 public assets, checks existing bytes,
+build inventories before selecting the 13 public assets, checks existing bytes,
 then removes redundant standalone components only after all retained files are
 present and verified. Release notes describe downloads, archive contents and use. Existing assets from another
 source commit, failed build jobs, unexpected files, and immutable releases stop
@@ -63,10 +64,26 @@ preserves manifest-covered Runtime files when linuxdeploy adjusts desktop ELF
 paths. After packaging, the AppImage is extracted and its embedded Runtime
 hashes are checked again. The guard regression tests remain internal.
 
+Linux builds embed AppImageUpdate information for `debug2048/Harnex`, using
+`latest` for stable versions and `latest-pre` for prereleases. Linux build hosts
+need `zsyncmake` (`sudo apt-get install zsync`); CI installs it automatically. The offline kit
+and public Release use `Harnex-<version>-x86_64.AppImage` or
+`Harnex-<version>-aarch64.AppImage`, with a matching `.AppImage.zsync` file.
+Collection preserves the AppImage bytes and zsync block checksums while updating
+the zsync filename and download URL. Both files are included in `SHA256SUMS`.
+CI checks the embedded update information, and release verification rejects
+missing sidecars or mismatched filenames, download URLs, lengths and hashes.
+See the [AppImage update guide](https://docs.appimage.org/packaging-guide/optional/updates.html).
+These changes apply to newly built artifacts; previously published AppImages
+without update information need a manual download of the first updateable build.
+Linux retains the Ubuntu 22.04 baseline: glibc 2.35 or newer and compatible
+WebKitGTK 4.1 system components are required.
+
 macOS builds use ad-hoc signing. Apple Developer ID signing and notarization
 require the separate signing credentials and acceptance process described in
 the deployment guide. Windows signing and automatic updater publication are
-also separate release steps.
+also separate release steps for the in-app Tauri updater; AppImageUpdate metadata
+does not require the `--updater` option.
 
 These public release workflows and their helper scripts are maintained in the
 internal source repository and included in every reviewed public export. The

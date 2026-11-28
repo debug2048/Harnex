@@ -15,6 +15,13 @@ Download `SHA256SUMS` alongside your selected artifact. Compare its entry with `
 - **Linux:** download the standalone AppImage, or get DEB/RPM installers from the complete offline kit's `desktop/` directory and install them with the distribution's package manager. AppImage also requires compatible system libraries. See the platform boundaries below.
 - **VS Code:** install the platform Runtime VSIX first, then the UI VSIX, and reload the window. Marketplace distribution is not required.
 
+New AppImage builds are named `Harnex-<version>-x86_64.AppImage` or
+`Harnex-<version>-aarch64.AppImage`. Their matching `.zsync` files support
+AppImageUpdate; an initial installation only needs the AppImage. Updates come
+from `debug2048/Harnex`, with stable and prerelease channels kept separate.
+Older AppImages without update information need a manual download of the first
+updateable build.
+
 1. Start with a personal conversation. In **Settings → Models**, configure the protocol, provider URL, API key when required and exact model ID, then select the model. A model service and any API credits are supplied by the user.
 2. Ask “Introduce yourself in one sentence.” For a failed request, check the endpoint, protocol, model ID, credentials and network first.
 3. Open your own project and ask “Read this project and describe its structure without modifying files.” Confirm the workspace and execution environment before approving subsequent writes or commands.
@@ -44,7 +51,7 @@ Native build targets are:
 | `win32-x64` | Windows 10 1903+ / Windows 11, x64 |
 | `darwin-arm64` | macOS 13+, Apple Silicon |
 | `darwin-x64` | macOS 13+, Intel |
-| `linux-x64` | Linux x64 with glibc and WebKitGTK compatible with the Ubuntu 22.04 build baseline |
+| `linux-x64` | Linux x64 with glibc 2.35+ and WebKitGTK 4.1 compatible with the Ubuntu 22.04 build baseline |
 | `linux-arm64` | Linux ARM64 with the same library requirements |
 
 Windows ARM64, 32-bit systems, Alpine/musl native packages and browser-hosted VS Code are outside the current distribution matrix. SSH Runtime servers support Linux x64/ARM64.

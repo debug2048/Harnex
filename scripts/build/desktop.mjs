@@ -29,6 +29,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, rmSync, mkdirSync, readdirSync, statSync, readFileSync, writeFileSync, cpSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appImageUpdateInformation, verifyAppImageZsync } from "./appimage.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const SRC_TAURI = join(ROOT, "src-tauri");
@@ -347,15 +348,29 @@ if (opts.dev) {
 }
 
 log(`tauri build${opts.debug ? " --debug" : ""}${opts.updater ? " (signed updater)" : ""}`);
+const bundlerEnv = { ...process.env };
+if (process.platform === "linux") {
+  const version = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
+  const updateInformation = appImageUpdateInformation(version, selectedRuntimeTarget());
+  bundlerEnv.LDAI_UPDATE_INFORMATION = updateInformation;
+  // Older linuxdeploy plugins use the unprefixed variable.
+  bundlerEnv.UPDATE_INFORMATION = updateInformation;
+}
 run(tools.tauri.cmd, [
   ...tools.tauri.pre,
   "build",
   ...(opts.verbose ? ["--verbose"] : []),
   ...(opts.debug ? ["--debug"] : []),
   ...(opts.updater ? ["--config", join(SRC_TAURI, "tauri.updater.conf.json")] : []),
-], ROOT);
+], ROOT, bundlerEnv);
 
 const bundleDir = join(SRC_TAURI, "target", opts.debug ? "debug" : "release", "bundle");
+if (process.platform === "linux") {
+  const appimageDir = join(bundleDir, "appimage");
+  const images = readdirSync(appimageDir).filter(name => name.endsWith(".AppImage"));
+  if (images.length !== 1) die("Expected exactly one AppImage with update metadata");
+  verifyAppImageZsync(join(appimageDir, images[0]));
+}
 if (isMac) verifyMacBundles(bundleDir, opts.macosRelease);
 ok("桌面安装包构建完成。");
 console.log(`产物目录: ${C.bold}${bundleDir}${C.reset}`);

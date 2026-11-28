@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { copyAppImageWithUpdate } from './appimage.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const target = option('--target') || platformTarget()
@@ -47,7 +48,10 @@ cpSync(runtime, join(staging, 'portable', 'runtime'), { recursive: true })
 const installers = newestDesktopArtifacts()
 if (installers.length) {
   mkdirSync(join(staging, 'desktop'), { recursive: true })
-  for (const installer of installers) copyFileSync(installer, join(staging, 'desktop', basename(installer)))
+  for (const installer of installers) {
+    if (installer.endsWith('.AppImage')) copyAppImageWithUpdate(installer, join(staging, 'desktop'), rootPackage.version, target)
+    else copyFileSync(installer, join(staging, 'desktop', basename(installer)))
+  }
 }
 
 if (target.startsWith('win32-')) {
